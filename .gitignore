@@ -1,0 +1,10 @@
+node_modules/
+.expo/
+dist/
+android/
+ios/
+*.log
+.DS_Store
+
+# Iconos generados por scripts/generar-iconos.mjs
+assets/images/*.png

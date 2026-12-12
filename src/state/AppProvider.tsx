@@ -1,0 +1,446 @@
+// Estado global: ajustes, biblioteca y reproductor (expo-audio).
+// Un solo AudioPlayer para toda la app; la cola es la lista desde
+// la que se tocó la canción (playlist o resultados de búsqueda).
+
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import {
+  setAudioModeAsync,
+  useAudioPlayer,
+  useAudioPlayerStatus,
+} from 'expo-audio';
+import type { Collection, Settings, Track } from '../types';
+import { loadSettings, saveSettings, serverBaseUrl } from '../services/settings';
+import { scanLibrary } from '../services/library';
+import { checkServer } from '../services/spoApi';
+import Constants from 'expo-constants';
+import { loadPlayStats, savePlayStats, type PlayStats } from '../services/stats';
+import { loadFavorites, saveFavorites } from '../services/favorites';
+
+export type RepeatMode = 'off' | 'all' | 'one';
+export type SleepMode = 'off' | 'minutes' | 'endOfTrack';
+
+type AppState = {
+  settings: Settings;
+  updateSettings: (patch: Partial<Settings>) => void;
+  baseUrl: string;
+  serverOnline: boolean | null;
+  refreshServer: () => Promise<void>;
+  collections: Collection[];
+  totalTracks: number;
+  withLyrics: number;
+  folderError: string | null;
+  scanning: boolean;
+  rescan: () => Promise<void>;
+  queue: Track[];
+  currentIndex: number;
+  current: Track | null;
+  playing: boolean;
+  currentTime: number;
+  duration: number;
+  shuffle: boolean;
+  repeat: RepeatMode;
+  playerError: string | null;
+  playStats: PlayStats;
+  favorites: string[];
+  isFavorite: (trackId: string) => boolean;
+  toggleFavorite: (trackId: string) => void;
+  sleepMode: SleepMode;
+  sleepRemainingSec: number | null;
+  setSleepMinutes: (minutes: number) => void;
+  setSleepEndOfTrack: () => void;
+  cancelSleep: () => void;
+  nextInQueue: Track | null;
+  queueJump: (index: number) => void;
+  queueMove: (index: number, direction: -1 | 1) => void;
+  queueRemove: (index: number) => void;
+  enqueue: (track: Track) => void;
+  playNextInQueue: (track: Track) => void;
+  playTrack: (list: Track[], index: number) => void;
+  togglePlay: () => void;
+  next: (auto?: boolean) => void;
+  previous: () => void;
+  seekTo: (seconds: number) => void;
+  toggleShuffle: () => void;
+  cycleRepeat: () => void;
+};
+
+const AppContext = createContext<AppState | null>(null);
+
+export const useApp = (): AppState => {
+  const ctx = useContext(AppContext);
+  if (!ctx) throw new Error('useApp fuera de AppProvider');
+  return ctx;
+};
+
+export const AppProvider = ({ children }: { children: React.ReactNode }): React.JSX.Element => {
+  const [settings, setSettings] = useState<Settings>({
+    serverHost: '127.0.0.1',
+    serverPort: '3000',
+    musicDirUri: null,
+  });
+  const [serverOnline, setServerOnline] = useState<boolean | null>(null);
+  const [collections, setCollections] = useState<Collection[]>([]);
+  const [totalTracks, setTotalTracks] = useState(0);
+  const [withLyrics, setWithLyrics] = useState(0);
+  const [folderError, setFolderError] = useState<string | null>(null);
+  const [scanning, setScanning] = useState(false);
+  const [queue, setQueue] = useState<Track[]>([]);
+  const [currentIndex, setCurrentIndex] = useState(-1);
+  const [shuffle, setShuffle] = useState(false);
+  const [repeat, setRepeat] = useState<RepeatMode>('off');
+  const [playerError, setPlayerError] = useState<string | null>(null);
+  const [playStats, setPlayStats] = useState<PlayStats>({});
+  const [favorites, setFavorites] = useState<string[]>([]);
+  const [sleepMode, setSleepMode] = useState<SleepMode>('off');
+  const [sleepEndsAt, setSleepEndsAt] = useState<number | null>(null);
+  const [sleepNow, setSleepNow] = useState(() => Date.now());
+  const sleepModeRef = useRef<SleepMode>('off');
+  const lastCountedRef = useRef<{ id: string; at: number }>({ id: '', at: 0 });
+  const finishedRef = useRef<string | null>(null);
+
+  const player = useAudioPlayer(null, { updateInterval: 250 });
+  const status = useAudioPlayerStatus(player);
+  const current = currentIndex >= 0 ? (queue[currentIndex] ?? null) : null;
+  const baseUrl = useMemo(() => serverBaseUrl(settings), [settings]);
+
+  const rescan = useCallback(async (): Promise<void> => {
+    const timer = setTimeout(() => setScanning(true), 0);
+    try {
+      const result = await scanLibrary(settings.musicDirUri);
+      setCollections(result.collections);
+      setTotalTracks(result.totalTracks);
+      setWithLyrics(result.withLyrics);
+      setFolderError(result.folderError);
+    } finally {
+      clearTimeout(timer);
+      setScanning(false);
+    }
+    // El indicador se enciende tras el primer tick para no bloquear
+    // el render inicial del escaneo.
+  }, [settings.musicDirUri]);
+
+  const refreshServer = useCallback(async (): Promise<void> => {
+    setServerOnline(await checkServer(baseUrl));
+  }, [baseUrl]);
+
+  useEffect(() => {
+    let alive = true;
+    loadPlayStats().then((loaded) => { if (alive) setPlayStats(loaded); });
+    loadFavorites().then((loaded) => { if (alive) setFavorites(loaded); });
+    loadSettings().then((loaded) => {
+      if (alive) setSettings(loaded);
+    });
+    setAudioModeAsync({
+      playsInSilentMode: true,
+      shouldPlayInBackground: true,
+      interruptionMode: 'doNotMix',
+    }).catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      rescan().catch(() => undefined);
+      refreshServer().catch(() => undefined);
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [rescan, refreshServer]);
+
+  const updateSettings = useCallback((patch: Partial<Settings>): void => {
+    setSettings((prev) => {
+      const nextSettings = { ...prev, ...patch };
+      saveSettings(nextSettings).catch(() => undefined);
+      return nextSettings;
+    });
+  }, []);
+
+  const startTrack = useCallback(
+    (track: Track): void => {
+      setPlayerError(null);
+      finishedRef.current = null;
+      try {
+        player.replace({ uri: track.uri });
+        // En Expo Go no hay servicio propio de pantalla de bloqueo:
+        // intentarlo solo genera el toast "Failed to activate lock
+        // screen controls". expoVersion solo existe en Expo Go.
+        if (!Constants.expoVersion) {
+          try {
+            player.setActiveForLockScreen(true, {
+              title: track.title,
+              artist: track.artist,
+              albumTitle: track.collection,
+            });
+          } catch {
+            // Sin controles de bloqueo la música igual suena.
+          }
+        }
+        player.play();
+        const now = Date.now();
+        if (lastCountedRef.current.id !== track.id || now - lastCountedRef.current.at > 30000) {
+          lastCountedRef.current = { id: track.id, at: now };
+          setPlayStats((prev) => {
+            const nextStats = {
+              ...prev,
+              [track.id]: { count: (prev[track.id]?.count ?? 0) + 1, lastAt: now },
+            };
+            savePlayStats(nextStats).catch(() => undefined);
+            return nextStats;
+          });
+        }
+      } catch {
+        setPlayerError(`No se pudo reproducir "${track.title}". El archivo puede estar dañado o sin permiso.`);
+      }
+    },
+    [player],
+  );
+
+
+  const applySleep = useCallback((mode: SleepMode, endsAt: number | null): void => {
+    sleepModeRef.current = mode;
+    setSleepMode(mode);
+    setSleepEndsAt(endsAt);
+    setSleepNow(Date.now());
+  }, []);
+
+  const cancelSleep = useCallback((): void => applySleep('off', null), [applySleep]);
+  const setSleepMinutes = useCallback(
+    (minutes: number): void => applySleep('minutes', Date.now() + minutes * 60000),
+    [applySleep],
+  );
+  const setSleepEndOfTrack = useCallback(
+    (): void => applySleep('endOfTrack', null),
+    [applySleep],
+  );
+
+  // Cuenta regresiva del temporizador: al vencer pausa suave
+  // (sin saltar de canción) y se apaga solo.
+  useEffect(() => {
+    if (sleepMode !== 'minutes' || sleepEndsAt === null) return;
+    const timer = setInterval(() => {
+      const now = Date.now();
+      setSleepNow(now);
+      if (now >= sleepEndsAt) {
+        player.pause();
+        applySleep('off', null);
+      }
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [sleepMode, sleepEndsAt, player, applySleep]);
+
+  const toggleFavorite = useCallback((trackId: string): void => {
+    setFavorites((prev) => {
+      const nextFavorites = prev.includes(trackId)
+        ? prev.filter((id) => id !== trackId)
+        : [trackId, ...prev];
+      saveFavorites(nextFavorites).catch(() => undefined);
+      return nextFavorites;
+    });
+  }, []);
+
+  const queueJump = useCallback(
+    (index: number): void => {
+      const track = queue[index];
+      if (!track) return;
+      setCurrentIndex(index);
+      startTrack(track);
+    },
+    [queue, startTrack],
+  );
+
+  const queueMove = useCallback(
+    (index: number, direction: -1 | 1): void => {
+      const target = index + direction;
+      if (index < 0 || target < 0 || index >= queue.length || target >= queue.length) return;
+      const nextQueue = [...queue];
+      [nextQueue[index], nextQueue[target]] = [nextQueue[target], nextQueue[index]];
+      setQueue(nextQueue);
+      if (currentIndex === index) setCurrentIndex(target);
+      else if (currentIndex === target) setCurrentIndex(index);
+    },
+    [queue, currentIndex],
+  );
+
+  const queueRemove = useCallback(
+    (index: number): void => {
+      if (index < 0 || index >= queue.length) return;
+      const nextQueue = queue.filter((_, i) => i !== index);
+      setQueue(nextQueue);
+      if (nextQueue.length === 0) {
+        setCurrentIndex(-1);
+        player.pause();
+        return;
+      }
+      if (index < currentIndex) {
+        setCurrentIndex(currentIndex - 1);
+      } else if (index === currentIndex) {
+        const nextIndex = Math.min(index, nextQueue.length - 1);
+        setCurrentIndex(nextIndex);
+        startTrack(nextQueue[nextIndex]);
+      }
+    },
+    [queue, currentIndex, player, startTrack],
+  );
+
+  const enqueue = useCallback(
+    (track: Track): void => {
+      if (queue.length === 0 || currentIndex < 0) {
+        setQueue([track]);
+        setCurrentIndex(0);
+        startTrack(track);
+        return;
+      }
+      setQueue((prev) => [...prev, track]);
+    },
+    [queue.length, currentIndex, startTrack],
+  );
+
+  const playNextInQueue = useCallback(
+    (track: Track): void => {
+      if (queue.length === 0 || currentIndex < 0) {
+        setQueue([track]);
+        setCurrentIndex(0);
+        startTrack(track);
+        return;
+      }
+      setQueue((prev) => [
+        ...prev.slice(0, currentIndex + 1),
+        track,
+        ...prev.slice(currentIndex + 1),
+      ]);
+    },
+    [queue.length, currentIndex, startTrack],
+  );
+
+  const playTrack = useCallback(
+    (list: Track[], index: number): void => {
+      const track = list[index];
+      if (!track) return;
+      setQueue(list);
+      setCurrentIndex(index);
+      startTrack(track);
+    },
+    [startTrack],
+  );
+
+  const next = useCallback(
+    (auto = false): void => {
+      if (queue.length === 0 || currentIndex < 0) return;
+      if (auto && repeat === 'one') {
+        player.seekTo(0).catch(() => undefined);
+        player.play();
+        return;
+      }
+      let nextIndex: number;
+      if (shuffle && queue.length > 1) {
+        do {
+          nextIndex = Math.floor(Math.random() * queue.length);
+        } while (nextIndex === currentIndex);
+      } else {
+        nextIndex = currentIndex + 1;
+        if (nextIndex >= queue.length) {
+          if (auto && repeat === 'off') return;
+          nextIndex = 0;
+        }
+      }
+      setCurrentIndex(nextIndex);
+      startTrack(queue[nextIndex]);
+    },
+    [queue, currentIndex, repeat, shuffle, player, startTrack],
+  );
+
+  const previous = useCallback((): void => {
+    if (queue.length === 0 || currentIndex < 0) return;
+    if (status.currentTime > 3) {
+      player.seekTo(0).catch(() => undefined);
+      return;
+    }
+    const prevIndex = currentIndex - 1 < 0 ? queue.length - 1 : currentIndex - 1;
+    setCurrentIndex(prevIndex);
+    startTrack(queue[prevIndex]);
+  }, [queue, currentIndex, status.currentTime, player, startTrack]);
+
+  // Fin de pista -> siguiente según repetir/aleatorio.
+  useEffect(() => {
+    if (!status.didJustFinish || !current) return;
+    if (finishedRef.current === current.id) return;
+    finishedRef.current = current.id;
+    if (sleepModeRef.current === 'endOfTrack') {
+      // El temporizador gana sobre repetir/aleatorio: pausa y listo.
+      player.pause();
+      applySleep('off', null);
+      return;
+    }
+    next(true);
+  }, [status.didJustFinish, current, next, player, applySleep]);
+
+  const value: AppState = {
+    settings,
+    updateSettings,
+    baseUrl,
+    serverOnline,
+    refreshServer,
+    collections,
+    totalTracks,
+    withLyrics,
+    folderError,
+    scanning,
+    rescan,
+    queue,
+    currentIndex,
+    current,
+    playing: status.playing,
+    currentTime: status.currentTime,
+    duration: status.duration,
+    shuffle,
+    repeat,
+    playerError,
+    playStats,
+    favorites,
+    isFavorite: (trackId) => favorites.includes(trackId),
+    toggleFavorite,
+    sleepMode,
+    sleepRemainingSec:
+      sleepMode === 'minutes' && sleepEndsAt !== null
+        ? Math.max(0, Math.ceil((sleepEndsAt - sleepNow) / 1000))
+        : null,
+    setSleepMinutes,
+    setSleepEndOfTrack,
+    cancelSleep,
+    nextInQueue:
+      currentIndex >= 0 && queue.length > 1
+        ? (queue[currentIndex + 1] ??
+          (repeat === 'all' ? queue[0] : null))
+        : null,
+    queueJump,
+    queueMove,
+    queueRemove,
+    enqueue,
+    playNextInQueue,
+    playTrack,
+    togglePlay: () => {
+      if (!current) return;
+      if (status.playing) player.pause();
+      else player.play();
+    },
+    next: () => next(false),
+    previous,
+    seekTo: (seconds) => {
+      player.seekTo(Math.max(0, seconds)).catch(() => undefined);
+    },
+    toggleShuffle: () => setShuffle((v) => !v),
+    cycleRepeat: () =>
+      setRepeat((v) => (v === 'off' ? 'all' : v === 'all' ? 'one' : 'off')),
+  };
+
+  return <AppContext.Provider value={value}>{children}</AppContext.Provider>;
+};
