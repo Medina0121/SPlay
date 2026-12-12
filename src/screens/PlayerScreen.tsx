@@ -162,6 +162,17 @@ export const PlayerScreen = ({
   // Tiempo efectivo de letra: ajuste por canción guardado en el
   // cliente (ver lyricsOffset.ts para el signo).
   const offset = app.lyricsOffset(current.id);
+  const syncEntry = app.lyricsOffsetEntry(current.id);
+  const syncStatusText =
+    syncEntry?.status === 'applied'
+      ? `Sincronía automática aplicada (${offset > 0 ? '+' : '−'}${Math.abs(offset).toFixed(1)} s)`
+      : syncEntry?.status === 'aligned'
+        ? 'Sincronía revisada: sin desfase'
+        : syncEntry?.status === 'none'
+          ? 'Sincronía revisada: sin versión comparable'
+          : syncEntry?.status === 'manual'
+            ? `Ajuste manual (${offset > 0 ? '+' : offset < 0 ? '−' : ''}${Math.abs(offset).toFixed(1)} s)`
+            : 'Sincronía automática: pendiente de revisión';
   const lyricsTime = progressState.currentTime + offset;
   const activeLine = lines[activeLineIndex(lines, lyricsTime)];
   const shareActiveLine = (): void => {
@@ -218,6 +229,7 @@ export const PlayerScreen = ({
                 <Text style={styles.lyricsCloseText}>Portada</Text>
               </FocusPressable>
             </View>
+            <Text style={styles.syncStatus}>{syncStatusText}</Text>
             <LyricsView
               lines={lines}
               currentTime={lyricsTime}
@@ -370,7 +382,7 @@ const styles = StyleSheet.create({
   topRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
   collection: { color: colors.muted, fontSize: sizes.smallFont, fontWeight: '700', textTransform: 'uppercase', flex: 1, textAlign: 'center' },
   coverBox: { alignItems: 'center', paddingVertical: isTV ? 30 : 20 },
-  lyricsBox: { height: isTV ? 420 : 340, marginVertical: 10 },
+  lyricsBox: { height: isTV ? 448 : 368, marginVertical: 10 },
   lyricsHead: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -378,6 +390,12 @@ const styles = StyleSheet.create({
     paddingHorizontal: 4,
   },
   lyricsHeadTitle: { color: colors.text, fontWeight: '800', fontSize: sizes.bodyFont },
+  syncStatus: {
+    color: colors.muted,
+    fontSize: sizes.smallFont,
+    paddingHorizontal: 4,
+    paddingVertical: 4,
+  },
   lyricsClose: {
     flexDirection: 'row',
     alignItems: 'center',

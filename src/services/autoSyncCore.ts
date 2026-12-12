@@ -2,9 +2,13 @@
 // para poder probarla en Node con datos sintéticos).
 //
 // Idea: el .lrc local puede venir de otra versión de la canción
-// (otro intro). Si LRCLIB tiene una versión sincronizada cuya
-// duración calza con el audio real, alineamos líneas idénticas
-// entre ambas versiones: offset = mediana(tLocal - tCandidata).
+// (otro intro; p. ej. de qqmusic). La duración de la candidata
+// NO es la prueba: versiones con outro distinto difieren varios
+// segundos (Amor Completo: candidata 242 s, audio 248 s) y aun
+// así sus líneas calzan desplazadas. La prueba fuerte es la
+// alineación: muchas líneas idénticas con el mismo desplazamiento
+// consistente. La duración solo ordena candidatas y descarta
+// absurdos. offset = mediana(tLocal - tCandidata).
 // Signo (ver lyricsOffset.ts): tiempo efectivo = tiempo + offset.
 // Si la letra local se muestra 8.4 s antes de cantarse, la
 // candidata trae esas líneas 8.4 s después y offset = -8.4.
@@ -31,6 +35,36 @@ export const normalizeLyricText = (text: string): string =>
     .replace(/[^a-z0-9 ]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
+
+// Normaliza título/artista para buscar y comparar: guiones bajos
+// de nombre de archivo ("Tito _El Bambino_"), acentos, feat./ft.
+// y coletillas de versión entre paréntesis o tras guión.
+export const normalizeTrackName = (name: string): string =>
+  normalizeLyricText(
+    name
+      .replace(/_/g, ' ')
+      .replace(/\b(feat|ft|featuring|con)\b.*$/i, ' ')
+      .replace(/\([^)]*\)/g, ' ')
+      .replace(/\[[^\]]*\]/g, ' ')
+      .replace(/\s+-\s+(remaster.*|live|en vivo|version.*|radio edit|single version)$/i, ' '),
+  );
+
+// Similitud por tokens: igualdad, subconjunto o solape alto.
+// Evita falsos positivos de includes() con nombres cortos.
+export const namesSimilar = (a: string, b: string): boolean => {
+  const na = normalizeTrackName(a);
+  const nb = normalizeTrackName(b);
+  if (!na || !nb) return false;
+  if (na === nb) return true;
+  const ta = new Set(na.split(' '));
+  const tb = new Set(nb.split(' '));
+  const common = [...ta].filter((t) => tb.has(t)).length;
+  const smaller = Math.min(ta.size, tb.size);
+  const larger = Math.max(ta.size, tb.size);
+  // Subconjunto (p. ej. artista principal sin el invitado) o
+  // solape de al menos 2/3 de los tokens del nombre mayor.
+  return common === smaller || common / larger >= 2 / 3;
+};
 
 const median = (values: number[]): number => {
   const sorted = [...values].sort((a, b) => a - b);
@@ -72,12 +106,11 @@ export const alignVersions = (
   return { offset, matches: diffs.length, consistency: consistent / diffs.length };
 };
 
-// Umbrales conservadores: la mayoría de la biblioteca ya
-// sincroniza bien y esto no debe romperla. Solo se aplica con
-// evidencia fuerte; en cualquier duda, null (offset 0, silencio).
+// Umbrales: la alineación manda y sigue estricta; la duración
+// solo ordena candidatas (ver cabecera). En duda, no se aplica.
 export const AUTO_SYNC_RULES = {
-  /** La versión candidata debe durar casi lo mismo que el audio. */
-  maxDurationDiffSec: 2,
+  /** Sanidad: más de esto ya es otra grabación, no otro outro. */
+  maxDurationDiffSec: 30,
   /** Líneas únicas coincidentes mínimas para fiarse. */
   minMatches: 8,
   /** Fracción de coincidencias consistentes con la mediana. */
@@ -87,13 +120,34 @@ export const AUTO_SYNC_RULES = {
   maxOffsetSec: 15,
 } as const;
 
-export const decideAutoOffset = (
+export type AutoSyncStatus = 'applied' | 'aligned' | 'none';
+
+export type AutoSyncDecision = {
+  status: AutoSyncStatus;
+  /** Offset a aplicar (0 salvo status 'applied'). */
+  offset: number;
+  alignment: Alignment | null;
+  durationDiff: number | null;
+  /** Candidatas comparables que pasaron similitud y alineación. */
+  candidates: number;
+};
+
+type Scored = {
+  offset: number;
+  alignment: Alignment;
+  durationDiff: number;
+};
+
+export const decideAutoSync = (
   local: LyricLine[],
   candidates: AutoSyncCandidate[],
   audioDuration: number,
-): { offset: number; alignment: Alignment; durationDiff: number } | null => {
-  if (!Number.isFinite(audioDuration) || audioDuration <= 0 || local.length < 8) return null;
-  let best: { offset: number; alignment: Alignment; durationDiff: number } | null = null;
+): AutoSyncDecision => {
+  const none: AutoSyncDecision = {
+    status: 'none', offset: 0, alignment: null, durationDiff: null, candidates: 0,
+  };
+  if (!Number.isFinite(audioDuration) || audioDuration <= 0 || local.length < 8) return none;
+  const scored: Scored[] = [];
   for (const candidate of candidates) {
     const durationDiff = Math.abs(candidate.duration - audioDuration);
     if (durationDiff > AUTO_SYNC_RULES.maxDurationDiffSec) continue;
@@ -102,19 +156,42 @@ export const decideAutoOffset = (
     if (!alignment) continue;
     if (alignment.matches < AUTO_SYNC_RULES.minMatches) continue;
     if (alignment.consistency < AUTO_SYNC_RULES.minConsistency) continue;
-    const offset = Math.round(alignment.offset * 10) / 10;
-    if (Math.abs(offset) < AUTO_SYNC_RULES.minOffsetSec) continue;
-    if (Math.abs(offset) > AUTO_SYNC_RULES.maxOffsetSec) continue;
-    // Entre candidatas válidas gana la de duración más exacta;
-    // a igualdad, la de más coincidencias.
-    if (
-      !best ||
-      durationDiff < best.durationDiff - 0.01 ||
-      (Math.abs(durationDiff - best.durationDiff) <= 0.01 &&
-        alignment.matches > best.alignment.matches)
-    ) {
-      best = { offset, alignment, durationDiff };
-    }
+    scored.push({
+      offset: Math.round(alignment.offset * 10) / 10,
+      alignment,
+      durationDiff,
+    });
   }
-  return best;
+  if (scored.length === 0) return none;
+  // Orden: más líneas y consistencia primero; la duración solo
+  // desempata entre alineaciones igual de fuertes.
+  const ranked = [...scored].sort((a, b) =>
+    b.alignment.matches - a.alignment.matches ||
+    b.alignment.consistency - a.alignment.consistency ||
+    a.durationDiff - b.durationDiff,
+  );
+  const best = ranked[0];
+  const base = {
+    alignment: best.alignment,
+    durationDiff: best.durationDiff,
+    candidates: scored.length,
+  };
+  if (Math.abs(best.offset) < AUTO_SYNC_RULES.minOffsetSec) {
+    return { status: 'aligned', offset: 0, ...base };
+  }
+  if (Math.abs(best.offset) > AUTO_SYNC_RULES.maxOffsetSec) {
+    return { status: 'none', offset: 0, ...base };
+  }
+  // Ambigüedad: otra candidata igual de fuerte apunta a un
+  // desplazamiento distinto. Mejor no tocar nada que adivinar.
+  const support = (offset: number): number =>
+    scored
+      .filter((c) => Math.abs(c.offset - offset) <= 0.6)
+      .reduce((sum, c) => sum + c.alignment.matches, 0);
+  const bestSupport = support(best.offset);
+  const rival = ranked.find((c) => Math.abs(c.offset - best.offset) > 0.6);
+  if (rival && support(rival.offset) >= bestSupport * 0.8) {
+    return { status: 'none', offset: 0, ...base };
+  }
+  return { status: 'applied', offset: best.offset, ...base };
 };

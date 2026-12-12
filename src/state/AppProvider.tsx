@@ -20,13 +20,14 @@ import type { Collection, Settings, Track } from '../types';
 import { loadSettings, saveSettings, serverBaseUrl } from '../services/settings';
 import { readLyrics, scanLibrary } from '../services/library';
 import { checkServer } from '../services/spoApi';
-import Constants, { ExecutionEnvironment } from 'expo-constants';
+import Constants, { AppOwnership, ExecutionEnvironment } from 'expo-constants';
 import { getCoverUri } from '../services/cover';
 import {
   AUTO_RECHECK_MS,
   clampOffset,
   loadLyricsOffsets,
   saveLyricsOffsets,
+  type LyricsOffsetEntry,
   type LyricsOffsets,
   type LyricsOffsetSource,
 } from '../services/lyricsOffset';
@@ -34,6 +35,19 @@ import { parseLrc } from '../services/lrc';
 import { detectAutoOffset } from '../services/autoSync';
 import { loadPlayStats, savePlayStats, type PlayStats } from '../services/stats';
 import { loadFavorites, saveFavorites } from '../services/favorites';
+
+// Servicio de fondo + pantalla de bloqueo: SOLO en build de
+// producción propio. En Expo Go de Arturo (SDK 58) ni
+// executionEnvironment ni expoVersion lo identificaron y el
+// servicio tronaba con Console Error no capturable en JS.
+// Regla segura multi-señal: producción (__DEV__ falso) Y no
+// StoreClient Y appOwnership no es 'expo'. Trade-off: un dev
+// client tampoco tendrá lock screen hasta el build release;
+// es preferible a un error en cada reproducción en Expo Go.
+const canUseBackgroundAudio =
+  !__DEV__ &&
+  Constants.executionEnvironment !== ExecutionEnvironment.StoreClient &&
+  Constants.appOwnership !== AppOwnership.Expo;
 
 export type RepeatMode = 'off' | 'all' | 'one';
 export type SleepMode = 'off' | 'minutes' | 'endOfTrack';
@@ -62,7 +76,9 @@ type AppState = {
   toggleFavorite: (trackId: string) => void;
   lyricsOffset: (trackId: string) => number;
   lyricsOffsetSource: (trackId: string) => LyricsOffsetSource | null;
+  lyricsOffsetEntry: (trackId: string) => LyricsOffsetEntry | null;
   setLyricsOffset: (trackId: string, seconds: number) => void;
+  clearLyricsOffset: (trackId: string) => void;
   setSleepMinutes: (minutes: number) => void;
   setSleepEndOfTrack: () => void;
   cancelSleep: () => void;
@@ -179,15 +195,13 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
     loadSettings().then((loaded) => {
       if (alive) setSettings(loaded);
     }).catch(() => undefined);
-    // En Expo Go/dev client no hay servicio propio de audio:
-    // pedir reproducción en fondo arranca un servicio que no
-    // puede enlazarse y sale el Console Error "Failed to start
-    // the expo-audio playback service". Solo en build propio.
-    const isStoreClient =
-      Constants.executionEnvironment === ExecutionEnvironment.StoreClient;
+    // Ver canUseBackgroundAudio: en Expo Go/dev pedir fondo
+    // arranca un servicio que no puede enlazarse y sale el
+    // Console Error "Failed to start the expo-audio playback
+    // service". Solo en build de producción propio.
     setAudioModeAsync({
       playsInSilentMode: true,
-      shouldPlayInBackground: !isStoreClient,
+      shouldPlayInBackground: canUseBackgroundAudio,
       interruptionMode: 'doNotMix',
     }).catch(() => undefined);
     return () => {
@@ -217,14 +231,11 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
       finishedRef.current = null;
       try {
         player.replace({ uri: track.uri });
-        // En Expo Go no hay servicio propio de pantalla de bloqueo:
-        // intentarlo genera el error nativo "Failed to activate
-        // lock screen controls", que no se puede capturar en JS.
-        // La detección correcta en SDK 58 es executionEnvironment
-        // (StoreClient = Expo Go o dev client); expoVersion no era
-        // fiable y en el Expo Go de Arturo no lo detectó. Solo se
-        // activa en build propio (Standalone/Bare), con portada.
-        if (Constants.executionEnvironment !== ExecutionEnvironment.StoreClient) {
+        // Ver canUseBackgroundAudio: fuera de build de
+        // producción propio, intentarlo genera el error nativo
+        // "Failed to activate lock screen controls", que no se
+        // puede capturar en JS.
+        if (canUseBackgroundAudio) {
           try {
             player.setActiveForLockScreen(true, {
               title: track.title,
@@ -326,8 +337,12 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
       lyricsOffsets[trackId]?.source ?? null,
     [lyricsOffsets],
   );
-  // Ajuste manual: gana siempre sobre el automático, incluido
-  // el cero de "Restablecer" (no se vuelve a auto-detectar).
+  const autoSyncTriedRef = useRef<Set<string>>(new Set());
+  const lyricsOffsetEntry = useCallback(
+    (trackId: string): LyricsOffsetEntry | null => lyricsOffsets[trackId] ?? null,
+    [lyricsOffsets],
+  );
+  // Ajuste manual: gana siempre sobre el automático.
   const setLyricsOffset = useCallback((trackId: string, seconds: number): void => {
     setLyricsOffsets((prev) => {
       const nextOffsets = {
@@ -335,6 +350,7 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
         [trackId]: {
           seconds: clampOffset(seconds),
           source: 'manual' as const,
+          status: 'manual' as const,
           checkedAt: Date.now(),
         },
       };
@@ -342,12 +358,26 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
       return nextOffsets;
     });
   }, []);
+  // Restablecer: borra la entrada (manual o auto) y dispara
+  // una revisión automática nueva de esa canción. Así Arturo
+  // puede soltar su ajuste manual y ver actuar la automática.
+  const [autoSyncNonce, setAutoSyncNonce] = useState(0);
+  const clearLyricsOffset = useCallback((trackId: string): void => {
+    autoSyncTriedRef.current.delete(trackId);
+    setLyricsOffsets((prev) => {
+      if (!(trackId in prev)) return prev;
+      const nextOffsets = { ...prev };
+      delete nextOffsets[trackId];
+      saveLyricsOffsets(nextOffsets).catch(() => undefined);
+      return nextOffsets;
+    });
+    setAutoSyncNonce((n) => n + 1);
+  }, []);
 
   // Auto-sincronía: una vez por canción, en segundo plano, al
   // reproducirla con duración conocida. Solo aplica con
   // evidencia fuerte de LRCLIB (ver autoSyncCore); si no, queda
   // registrada la revisión y no se vuelve a consultar en un mes.
-  const autoSyncTriedRef = useRef<Set<string>>(new Set());
   const offsetsRef = useRef<LyricsOffsets>({});
   useEffect(() => { offsetsRef.current = lyricsOffsets; }, [lyricsOffsets]);
   const currentId = current?.id;
@@ -380,6 +410,7 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
             [track.id]: {
               seconds: detected ?? 0,
               source: 'auto' as const,
+              status: result.status,
               checkedAt: Date.now(),
             },
           };
@@ -391,7 +422,7 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
     return () => { alive = false; };
     // Solo al cambiar de canción o conocerse su duración.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentId, durationKnown]);
+  }, [currentId, durationKnown, autoSyncNonce]);
 
   const queueJump = useCallback(
     (index: number): void => {
@@ -583,7 +614,9 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
     toggleFavorite,
     lyricsOffset,
     lyricsOffsetSource,
+    lyricsOffsetEntry,
     setLyricsOffset,
+    clearLyricsOffset,
     setSleepMinutes,
     setSleepEndOfTrack,
     cancelSleep,
@@ -609,7 +642,7 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
     settings, updateSettings, baseUrl, serverOnline, refreshServer,
     collections, totalTracks, withLyrics, folderError, scanning, rescan,
     queue, currentIndex, current, shuffle, repeat, playerError,
-    playStats, favorites, isFavorite, toggleFavorite, lyricsOffset, lyricsOffsetSource, setLyricsOffset,
+    playStats, favorites, isFavorite, toggleFavorite, lyricsOffset, lyricsOffsetSource, lyricsOffsetEntry, setLyricsOffset, clearLyricsOffset,
     setSleepMinutes, setSleepEndOfTrack, cancelSleep,
     queueJump, queueMove, queueRemove, enqueue, playNextInQueue,
     playTrack, togglePlay, nextManual, previous, seekTo,

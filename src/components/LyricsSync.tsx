@@ -23,6 +23,7 @@ export const LyricsSyncControl = ({
   if (!current || lines.length === 0) return null;
 
   const offset = app.lyricsOffset(current.id);
+  const entry = app.lyricsOffsetEntry(current.id);
   const effective = progress.currentTime + offset;
   const active = activeLineIndex(lines, effective);
   // Calibración: la siguiente línea que aún no se muestra. Al tocar
@@ -44,20 +45,26 @@ export const LyricsSyncControl = ({
         <Ionicons name="timer-outline" size={16} color={colors.cyan} />
         <Text style={styles.title}>Sincronía de letra</Text>
         <Text style={styles.offset}>{formatOffset(offset)}</Text>
-        {offset !== 0 ? (
+        {entry ? (
           <FocusPressable
             style={styles.resetBtn}
-            onPress={() => app.setLyricsOffset(current.id, 0)}
-            accessibilityLabel="Restablecer sincronía a cero"
+            onPress={() => app.clearLyricsOffset(current.id)}
+            accessibilityLabel="Restablecer sincronía y revisar de nuevo automáticamente"
           >
             <Text style={styles.resetText}>Restablecer</Text>
           </FocusPressable>
         ) : null}
       </View>
       <Text style={styles.help}>
-        {app.lyricsOffsetSource(current.id) === 'auto' && offset !== 0
-          ? 'Ajuste automático detectado. Si aún no calza, corrígelo aquí: tu ajuste manda.'
-          : 'La sincronía se detecta sola. Si una letra no calza, ajústala aquí: adelantada, baja; atrasada, sube.'}
+        {entry?.status === 'applied'
+          ? `Sincronía automática aplicada (${formatOffset(offset)}). Si aún no calza, corrígela aquí: tu ajuste manda. Restablecer vuelve a revisar sola.`
+          : entry?.status === 'aligned'
+            ? 'Sincronía revisada automáticamente: sin desfase. Si no calza, ajústala aquí: adelantada, baja; atrasada, sube.'
+            : entry?.status === 'none'
+              ? 'Sincronía revisada: sin versión comparable en LRCLIB. Si no calza, ajústala aquí: adelantada, baja; atrasada, sube.'
+              : entry?.status === 'manual'
+                ? 'Ajuste manual tuyo: manda sobre el automático. Restablecer lo suelta y la app revisa sola de nuevo.'
+                : 'La sincronía se detecta sola al reproducir. Si una letra no calza, ajústala aquí: adelantada, baja; atrasada, sube.'}
       </Text>
       <View style={styles.row}>
         <FocusPressable style={styles.btn} onPress={() => nudge(-0.5)} accessibilityLabel="Letra adelantada: bajar medio segundo">
