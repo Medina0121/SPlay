@@ -18,16 +18,20 @@ import {
 } from 'expo-audio';
 import type { Collection, Settings, Track } from '../types';
 import { loadSettings, saveSettings, serverBaseUrl } from '../services/settings';
-import { scanLibrary } from '../services/library';
+import { readLyrics, scanLibrary } from '../services/library';
 import { checkServer } from '../services/spoApi';
 import Constants, { ExecutionEnvironment } from 'expo-constants';
 import { getCoverUri } from '../services/cover';
 import {
+  AUTO_RECHECK_MS,
   clampOffset,
   loadLyricsOffsets,
   saveLyricsOffsets,
   type LyricsOffsets,
+  type LyricsOffsetSource,
 } from '../services/lyricsOffset';
+import { parseLrc } from '../services/lrc';
+import { detectAutoOffset } from '../services/autoSync';
 import { loadPlayStats, savePlayStats, type PlayStats } from '../services/stats';
 import { loadFavorites, saveFavorites } from '../services/favorites';
 
@@ -57,6 +61,7 @@ type AppState = {
   isFavorite: (trackId: string) => boolean;
   toggleFavorite: (trackId: string) => void;
   lyricsOffset: (trackId: string) => number;
+  lyricsOffsetSource: (trackId: string) => LyricsOffsetSource | null;
   setLyricsOffset: (trackId: string, seconds: number) => void;
   setSleepMinutes: (minutes: number) => void;
   setSleepEndOfTrack: () => void;
@@ -174,9 +179,15 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
     loadSettings().then((loaded) => {
       if (alive) setSettings(loaded);
     }).catch(() => undefined);
+    // En Expo Go/dev client no hay servicio propio de audio:
+    // pedir reproducción en fondo arranca un servicio que no
+    // puede enlazarse y sale el Console Error "Failed to start
+    // the expo-audio playback service". Solo en build propio.
+    const isStoreClient =
+      Constants.executionEnvironment === ExecutionEnvironment.StoreClient;
     setAudioModeAsync({
       playsInSilentMode: true,
-      shouldPlayInBackground: true,
+      shouldPlayInBackground: !isStoreClient,
       interruptionMode: 'doNotMix',
     }).catch(() => undefined);
     return () => {
@@ -307,19 +318,80 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
   }, []);
 
   const lyricsOffset = useCallback(
-    (trackId: string): number => lyricsOffsets[trackId] ?? 0,
+    (trackId: string): number => lyricsOffsets[trackId]?.seconds ?? 0,
     [lyricsOffsets],
   );
+  const lyricsOffsetSource = useCallback(
+    (trackId: string): LyricsOffsetSource | null =>
+      lyricsOffsets[trackId]?.source ?? null,
+    [lyricsOffsets],
+  );
+  // Ajuste manual: gana siempre sobre el automático, incluido
+  // el cero de "Restablecer" (no se vuelve a auto-detectar).
   const setLyricsOffset = useCallback((trackId: string, seconds: number): void => {
     setLyricsOffsets((prev) => {
-      const value = clampOffset(seconds);
-      const nextOffsets = { ...prev };
-      if (value === 0) delete nextOffsets[trackId];
-      else nextOffsets[trackId] = value;
+      const nextOffsets = {
+        ...prev,
+        [trackId]: {
+          seconds: clampOffset(seconds),
+          source: 'manual' as const,
+          checkedAt: Date.now(),
+        },
+      };
       saveLyricsOffsets(nextOffsets).catch(() => undefined);
       return nextOffsets;
     });
   }, []);
+
+  // Auto-sincronía: una vez por canción, en segundo plano, al
+  // reproducirla con duración conocida. Solo aplica con
+  // evidencia fuerte de LRCLIB (ver autoSyncCore); si no, queda
+  // registrada la revisión y no se vuelve a consultar en un mes.
+  const autoSyncTriedRef = useRef<Set<string>>(new Set());
+  const offsetsRef = useRef<LyricsOffsets>({});
+  useEffect(() => { offsetsRef.current = lyricsOffsets; }, [lyricsOffsets]);
+  const currentId = current?.id;
+  const durationKnown = status.duration > 0 ? Math.round(status.duration) : 0;
+  useEffect(() => {
+    if (!current || !current.lyricsUri || durationKnown <= 0) return;
+    const entry = offsetsRef.current[current.id];
+    if (entry?.source === 'manual') return;
+    if (entry && Date.now() - entry.checkedAt < AUTO_RECHECK_MS) return;
+    if (autoSyncTriedRef.current.has(current.id)) return;
+    autoSyncTriedRef.current.add(current.id);
+    let alive = true;
+    const track = current;
+    readLyrics(track)
+      .then(async (content) => {
+        if (!content) return null;
+        const lines = parseLrc(content);
+        if (lines.length < 8) return null;
+        return detectAutoOffset(track, lines, durationKnown);
+      })
+      .then((result) => {
+        if (!alive || !result || !result.conclusive) return;
+        const detected = result.offset;
+        // Si el usuario ajustó a mano mientras tanto, eso gana.
+        if (offsetsRef.current[track.id]?.source === 'manual') return;
+        setLyricsOffsets((prev) => {
+          if (prev[track.id]?.source === 'manual') return prev;
+          const nextOffsets = {
+            ...prev,
+            [track.id]: {
+              seconds: detected ?? 0,
+              source: 'auto' as const,
+              checkedAt: Date.now(),
+            },
+          };
+          saveLyricsOffsets(nextOffsets).catch(() => undefined);
+          return nextOffsets;
+        });
+      })
+      .catch(() => undefined);
+    return () => { alive = false; };
+    // Solo al cambiar de canción o conocerse su duración.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentId, durationKnown]);
 
   const queueJump = useCallback(
     (index: number): void => {
@@ -510,6 +582,7 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
     isFavorite,
     toggleFavorite,
     lyricsOffset,
+    lyricsOffsetSource,
     setLyricsOffset,
     setSleepMinutes,
     setSleepEndOfTrack,
@@ -536,7 +609,7 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
     settings, updateSettings, baseUrl, serverOnline, refreshServer,
     collections, totalTracks, withLyrics, folderError, scanning, rescan,
     queue, currentIndex, current, shuffle, repeat, playerError,
-    playStats, favorites, isFavorite, toggleFavorite, lyricsOffset, setLyricsOffset,
+    playStats, favorites, isFavorite, toggleFavorite, lyricsOffset, lyricsOffsetSource, setLyricsOffset,
     setSleepMinutes, setSleepEndOfTrack, cancelSleep,
     queueJump, queueMove, queueRemove, enqueue, playNextInQueue,
     playTrack, togglePlay, nextManual, previous, seekTo,

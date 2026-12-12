@@ -203,6 +203,14 @@ export const PlayerScreen = ({
               ) : null}
               <FocusPressable
                 style={styles.lyricsClose}
+                onPress={() => setSyncOpen((v) => !v)}
+                accessibilityLabel="Ajuste manual de sincronía de la letra"
+              >
+                <Ionicons name="timer-outline" size={16} color={colors.cyan} />
+                <Text style={styles.lyricsCloseText}>Ajustar</Text>
+              </FocusPressable>
+              <FocusPressable
+                style={styles.lyricsClose}
                 onPress={() => setShowLyrics(false)}
                 accessibilityLabel="Volver a la portada"
               >
@@ -218,6 +226,7 @@ export const PlayerScreen = ({
               onSeekLine={(lineTime) => app.seekTo(lineTime - offset)}
               onShareLine={(text) => shareLyricLine(text, current).catch(() => undefined)}
             />
+            {syncOpen ? <LyricsSyncControl lines={lines} /> : null}
           </View>
         ) : (
           <View style={styles.coverBox}>
@@ -231,6 +240,9 @@ export const PlayerScreen = ({
         <Text style={styles.artist} numberOfLines={1}>
           {current.artist}
         </Text>
+        {app.lyricsOffsetSource(current.id) === 'auto' && offset !== 0 ? (
+          <Text style={styles.autoSyncBadge}>Sincronía automática</Text>
+        ) : null}
         {app.playerError ? <Text style={styles.error}>{app.playerError}</Text> : null}
 
         <Pressable
@@ -314,37 +326,14 @@ export const PlayerScreen = ({
                   : 'Sueño'}
             </Text>
           </FocusPressable>
-        </View>
-        {sleepOpen ? (
-          <View style={styles.sleepWrap}>
-            <SleepTimerControl />
-          </View>
-        ) : null}
-        <View style={styles.seekRow}>
-          <FocusPressable style={styles.smallBtn} onPress={() => app.seekTo(progressState.currentTime - 10)} accessibilityLabel="Retroceder 10 segundos">
-            <Text style={styles.smallBtnText}>−10 s</Text>
-          </FocusPressable>
           <FocusPressable style={styles.smallBtn} onPress={onKaraoke} accessibilityLabel="Cantar en karaoke">
             <Ionicons name="mic" size={15} color={colors.accent} />
             <Text style={styles.smallBtnText}>Karaoke</Text>
           </FocusPressable>
-          <FocusPressable style={styles.smallBtn} onPress={() => app.seekTo(progressState.currentTime + 10)} accessibilityLabel="Adelantar 10 segundos">
-            <Text style={styles.smallBtnText}>+10 s</Text>
-          </FocusPressable>
-          <FocusPressable
-            style={styles.smallBtn}
-            onPress={() => setSyncOpen((v) => !v)}
-            accessibilityLabel="Ajustar sincronía de la letra"
-          >
-            <Ionicons name="timer-outline" size={15} color={offset !== 0 ? colors.cyan : colors.muted} />
-            <Text style={styles.smallBtnText}>
-              {offset !== 0 ? `Letra ${offset > 0 ? '+' : '−'}${Math.abs(offset).toFixed(1)} s` : 'Sincronía'}
-            </Text>
-          </FocusPressable>
         </View>
-        {syncOpen ? (
+        {sleepOpen ? (
           <View style={styles.sleepWrap}>
-            <LyricsSyncControl lines={lines} />
+            <SleepTimerControl />
           </View>
         ) : null}
 
@@ -403,6 +392,7 @@ const styles = StyleSheet.create({
   lyricsCloseText: { color: colors.cyan, fontWeight: '700', fontSize: sizes.smallFont },
   title: { color: colors.text, fontSize: sizes.titleFont, fontWeight: '900', textAlign: 'center' },
   artist: { color: colors.muted, fontSize: sizes.bodyFont, textAlign: 'center', marginTop: 4 },
+  autoSyncBadge: { color: colors.cyan, textAlign: 'center', marginTop: 6, fontSize: sizes.smallFont, fontWeight: '700' },
   error: { color: colors.danger, textAlign: 'center', marginTop: 8, fontSize: sizes.smallFont },
   progressTouch: { paddingVertical: 14, marginTop: 8 },
   progressTrack: { height: 5, borderRadius: 3, backgroundColor: colors.surfaceHigh, overflow: 'hidden' },

@@ -55,8 +55,9 @@ export const LyricsSyncControl = ({
         ) : null}
       </View>
       <Text style={styles.help}>
-        Si la letra va adelantada, baja el ajuste. Si va atrasada, súbelo.
-        Se guarda solo para esta canción.
+        {app.lyricsOffsetSource(current.id) === 'auto' && offset !== 0
+          ? 'Ajuste automático detectado. Si aún no calza, corrígelo aquí: tu ajuste manda.'
+          : 'La sincronía se detecta sola. Si una letra no calza, ajústala aquí: adelantada, baja; atrasada, sube.'}
       </Text>
       <View style={styles.row}>
         <FocusPressable style={styles.btn} onPress={() => nudge(-0.5)} accessibilityLabel="Letra adelantada: bajar medio segundo">
