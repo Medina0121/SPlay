@@ -38,13 +38,10 @@ type AppState = {
   withLyrics: number;
   folderError: string | null;
   scanning: boolean;
-  rescan: () => Promise<void>;
+  rescan: (force?: boolean) => Promise<void>;
   queue: Track[];
   currentIndex: number;
   current: Track | null;
-  playing: boolean;
-  currentTime: number;
-  duration: number;
   shuffle: boolean;
   repeat: RepeatMode;
   playerError: string | null;
@@ -52,8 +49,6 @@ type AppState = {
   favorites: string[];
   isFavorite: (trackId: string) => boolean;
   toggleFavorite: (trackId: string) => void;
-  sleepMode: SleepMode;
-  sleepRemainingSec: number | null;
   setSleepMinutes: (minutes: number) => void;
   setSleepEndOfTrack: () => void;
   cancelSleep: () => void;
@@ -73,6 +68,26 @@ type AppState = {
 };
 
 const AppContext = createContext<AppState | null>(null);
+
+// Progreso en contexto aparte: el tick del reproductor (2/s) solo
+// re-renderiza a quien pinta progreso/letra, no a toda la app.
+// Antes un solo contexto gigante re-renderizaba biblioteca, filas
+// y pantallas 4 veces por segundo mientras sonaba musica.
+export type ProgressState = {
+  playing: boolean;
+  currentTime: number;
+  duration: number;
+  sleepMode: SleepMode;
+  sleepRemainingSec: number | null;
+};
+const ProgressContext = createContext<ProgressState>({
+  playing: false,
+  currentTime: 0,
+  duration: 0,
+  sleepMode: 'off',
+  sleepRemainingSec: null,
+});
+export const useProgress = (): ProgressState => useContext(ProgressContext);
 
 export const useApp = (): AppState => {
   const ctx = useContext(AppContext);
@@ -105,13 +120,23 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
   const sleepModeRef = useRef<SleepMode>('off');
   const lastCountedRef = useRef<{ id: string; at: number }>({ id: '', at: 0 });
   const finishedRef = useRef<string | null>(null);
+  const statusRef = useRef({ playing: false, currentTime: 0 });
 
-  const player = useAudioPlayer(null, { updateInterval: 250 });
+  const player = useAudioPlayer(null, { updateInterval: 500 });
   const status = useAudioPlayerStatus(player);
+  useEffect(() => {
+    statusRef.current = { playing: status.playing, currentTime: status.currentTime };
+  }, [status.playing, status.currentTime]);
   const current = currentIndex >= 0 ? (queue[currentIndex] ?? null) : null;
   const baseUrl = useMemo(() => serverBaseUrl(settings), [settings]);
 
-  const rescan = useCallback(async (): Promise<void> => {
+  const scannedForRef = useRef<string | null | undefined>(undefined);
+  const rescan = useCallback(async (force = false): Promise<void> => {
+    // Al arrancar, settings pasa de null a la carpeta guardada y el
+    // efecto disparaba dos escaneos SAF seguidos. Sin force, cada
+    // carpeta se escanea una vez; el boton y Descargas fuerzan.
+    if (!force && scannedForRef.current === settings.musicDirUri) return;
+    scannedForRef.current = settings.musicDirUri;
     const timer = setTimeout(() => setScanning(true), 0);
     try {
       const result = await scanLibrary(settings.musicDirUri);
@@ -237,6 +262,11 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
     return () => clearInterval(timer);
   }, [sleepMode, sleepEndsAt, player, applySleep]);
 
+  const favoritesSet = useMemo(() => new Set(favorites), [favorites]);
+  const isFavorite = useCallback(
+    (trackId: string): boolean => favoritesSet.has(trackId),
+    [favoritesSet],
+  );
   const toggleFavorite = useCallback((trackId: string): void => {
     setFavorites((prev) => {
       const nextFavorites = prev.includes(trackId)
@@ -360,14 +390,14 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
 
   const previous = useCallback((): void => {
     if (queue.length === 0 || currentIndex < 0) return;
-    if (status.currentTime > 3) {
+    if (statusRef.current.currentTime > 3) {
       player.seekTo(0).catch(() => undefined);
       return;
     }
     const prevIndex = currentIndex - 1 < 0 ? queue.length - 1 : currentIndex - 1;
     setCurrentIndex(prevIndex);
     startTrack(queue[prevIndex]);
-  }, [queue, currentIndex, status.currentTime, player, startTrack]);
+  }, [queue, currentIndex, player, startTrack]);
 
   // Fin de pista -> siguiente según repetir/aleatorio.
   useEffect(() => {
@@ -383,7 +413,25 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
     next(true);
   }, [status.didJustFinish, current, next, player, applySleep]);
 
-  const value: AppState = {
+  const togglePlay = useCallback((): void => {
+    if (!current) return;
+    if (statusRef.current.playing) player.pause();
+    else player.play();
+  }, [current, player]);
+  const nextManual = useCallback((): void => next(false), [next]);
+  const seekTo = useCallback(
+    (seconds: number): void => {
+      player.seekTo(Math.max(0, seconds)).catch(() => undefined);
+    },
+    [player],
+  );
+  const toggleShuffle = useCallback((): void => setShuffle((v) => !v), []);
+  const cycleRepeat = useCallback(
+    (): void => setRepeat((v) => (v === 'off' ? 'all' : v === 'all' ? 'one' : 'off')),
+    [],
+  );
+
+  const value = useMemo<AppState>(() => ({
     settings,
     updateSettings,
     baseUrl,
@@ -398,21 +446,13 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
     queue,
     currentIndex,
     current,
-    playing: status.playing,
-    currentTime: status.currentTime,
-    duration: status.duration,
     shuffle,
     repeat,
     playerError,
     playStats,
     favorites,
-    isFavorite: (trackId) => favorites.includes(trackId),
+    isFavorite,
     toggleFavorite,
-    sleepMode,
-    sleepRemainingSec:
-      sleepMode === 'minutes' && sleepEndsAt !== null
-        ? Math.max(0, Math.ceil((sleepEndsAt - sleepNow) / 1000))
-        : null,
     setSleepMinutes,
     setSleepEndOfTrack,
     cancelSleep,
@@ -427,20 +467,41 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
     enqueue,
     playNextInQueue,
     playTrack,
-    togglePlay: () => {
-      if (!current) return;
-      if (status.playing) player.pause();
-      else player.play();
-    },
-    next: () => next(false),
+    togglePlay,
+    next: nextManual,
     previous,
-    seekTo: (seconds) => {
-      player.seekTo(Math.max(0, seconds)).catch(() => undefined);
-    },
-    toggleShuffle: () => setShuffle((v) => !v),
-    cycleRepeat: () =>
-      setRepeat((v) => (v === 'off' ? 'all' : v === 'all' ? 'one' : 'off')),
-  };
+    seekTo,
+    toggleShuffle,
+    cycleRepeat,
+  }), [
+    settings, updateSettings, baseUrl, serverOnline, refreshServer,
+    collections, totalTracks, withLyrics, folderError, scanning, rescan,
+    queue, currentIndex, current, shuffle, repeat, playerError,
+    playStats, favorites, isFavorite, toggleFavorite,
+    setSleepMinutes, setSleepEndOfTrack, cancelSleep,
+    queueJump, queueMove, queueRemove, enqueue, playNextInQueue,
+    playTrack, togglePlay, nextManual, previous, seekTo,
+    toggleShuffle, cycleRepeat,
+  ]);
 
-  return <AppContext.Provider value={value}>{children}</AppContext.Provider>;
+  const progress = useMemo<ProgressState>(
+    () => ({
+      playing: status.playing,
+      currentTime: status.currentTime,
+      duration: status.duration,
+      sleepMode,
+      sleepRemainingSec:
+        sleepMode === 'minutes' && sleepEndsAt !== null
+          ? Math.max(0, Math.ceil((sleepEndsAt - sleepNow) / 1000))
+          : null,
+    }),
+    [status.playing, status.currentTime, status.duration, sleepMode, sleepEndsAt, sleepNow],
+  );
+
+
+  return (
+    <AppContext.Provider value={value}>
+      <ProgressContext.Provider value={progress}>{children}</ProgressContext.Provider>
+    </AppContext.Provider>
+  );
 };

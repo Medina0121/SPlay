@@ -2,12 +2,12 @@
 // portadas, vistas Todas / Con letra / Más escuchadas / Recientes
 // y buscador local. Nada de chips cortados: tarjetas legibles.
 
-import React, { useMemo, useState } from 'react';
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { FlatList, StyleSheet, Text, TextInput, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { colors, isTV, sizes } from '../theme';
 import type { Track } from '../types';
-import { useApp } from '../state/AppProvider';
+import { useApp, useProgress } from '../state/AppProvider';
 import { pickMusicDirectory } from '../services/library';
 import { Cover, FocusPressable } from '../components/ui';
 
@@ -24,6 +24,122 @@ type Card = {
   coverTrack: Track | null;
   count: number;
 };
+// Solo este icono escucha el progreso: la lista no se
+// re-renderiza con el tick del reproductor.
+const PlayingIcon = (): React.JSX.Element => {
+  const { playing } = useProgress();
+  return (
+    <Ionicons name={playing ? 'volume-high' : 'pause'} size={20} color={colors.accent} />
+  );
+};
+
+
+type TrackRowProps = {
+  track: Track;
+  index: number;
+  isCurrent: boolean;
+  plays: number;
+  favorite: boolean;
+  onPlay: (index: number) => void;
+  onToggleFavorite: (trackId: string) => void;
+  onPlayNext: (track: Track) => void;
+  onEnqueue: (track: Track) => void;
+};
+
+// Fila memoizada: con props estables, el scroll y el tick del
+// reproductor no re-renderizan las filas ya pintadas.
+const TrackRow = memo(({
+  track: item,
+  index,
+  isCurrent,
+  plays,
+  favorite,
+  onPlay,
+  onToggleFavorite,
+  onPlayNext,
+  onEnqueue,
+}: TrackRowProps): React.JSX.Element => (
+  <FocusPressable
+    style={[styles.row, isCurrent && styles.rowCurrent]}
+    onPress={() => onPlay(index)}
+    accessibilityLabel={`${item.title}, ${item.artist}`}
+  >
+    <Cover track={item} size={isTV ? 60 : 52} />
+    <View style={styles.rowMeta}>
+      <Text style={[styles.rowTitle, isCurrent && styles.rowTitleCurrent]} numberOfLines={1}>
+        {item.title}
+      </Text>
+      <Text style={styles.rowArtist} numberOfLines={1}>
+        {item.artist} · {item.collection}
+        {plays > 0 ? ` · ${plays} ${plays === 1 ? 'vez' : 'veces'}` : ''}
+      </Text>
+    </View>
+    <FocusPressable
+      style={styles.rowAction}
+      onPress={() => onToggleFavorite(item.id)}
+      accessibilityLabel={favorite ? `Quitar ${item.title} de favoritos` : `Agregar ${item.title} a favoritos`}
+    >
+      <Ionicons
+        name={favorite ? 'heart' : 'heart-outline'}
+        size={21}
+        color={favorite ? colors.accent : colors.muted}
+      />
+    </FocusPressable>
+    <FocusPressable
+      style={styles.rowAction}
+      onPress={() => onPlayNext(item)}
+      accessibilityLabel={`Reproducir ${item.title} a continuación`}
+    >
+      <Ionicons name="play-forward-outline" size={20} color={colors.muted} />
+    </FocusPressable>
+    <FocusPressable
+      style={styles.rowAction}
+      onPress={() => onEnqueue(item)}
+      accessibilityLabel={`Agregar ${item.title} a la cola`}
+    >
+      <Ionicons name="add-circle-outline" size={21} color={colors.muted} />
+    </FocusPressable>
+    {item.lyricsUri ? (
+      <View style={styles.lyricsBadge}>
+        <Text style={styles.lyricsBadgeText}>Con letra</Text>
+      </View>
+    ) : null}
+    {isCurrent ? <PlayingIcon /> : null}
+  </FocusPressable>
+));
+TrackRow.displayName = 'TrackRow';
+
+const CollectionCard = memo(({
+  item,
+  onOpen,
+}: {
+  item: Card;
+  onOpen: (key: ViewKey) => void;
+}): React.JSX.Element => (
+  <FocusPressable
+    style={styles.card}
+    onPress={() => onOpen(item.key)}
+    accessibilityLabel={`${item.name}, ${item.detail}`}
+  >
+    {item.coverTrack ? (
+      <Cover track={item.coverTrack} size={isTV ? 150 : 132} />
+    ) : (
+      <View style={[styles.cardIcon, { width: isTV ? 150 : 132, height: isTV ? 150 : 132 }]}>
+        <Ionicons name={item.icon} size={44} color={colors.accent} />
+      </View>
+    )}
+    <View style={styles.cardMeta}>
+      <Ionicons name={item.icon} size={15} color={colors.cyan} />
+      <Text style={styles.cardName} numberOfLines={1}>
+        {item.name}
+      </Text>
+    </View>
+    <Text style={styles.cardDetail} numberOfLines={1}>
+      {item.detail}
+    </Text>
+  </FocusPressable>
+));
+CollectionCard.displayName = 'CollectionCard';
 
 export const MusicScreen = ({
   onOpenPlayer,
@@ -41,7 +157,6 @@ export const MusicScreen = ({
     updateSettings,
     playTrack,
     current,
-    playing,
     playStats,
     favorites,
     isFavorite,
@@ -50,9 +165,20 @@ export const MusicScreen = ({
     playNextInQueue,
   } = useApp();
   const [query, setQuery] = useState('');
+  const [debouncedQuery, setDebouncedQuery] = useState('');
   const [view, setView] = useState<ViewKey>('inicio');
+  useEffect(() => {
+    const timer = setTimeout(() => setDebouncedQuery(query), 180);
+    return () => clearTimeout(timer);
+  }, [query]);
 
   const allTracks = useMemo(() => collections.flatMap((c) => c.tracks), [collections]);
+  // Texto de busqueda normalizado una sola vez por biblioteca, no
+  // en cada tecla sobre 324 canciones.
+  const searchIndex = useMemo(
+    () => new Map(allTracks.map((track) => [track.id, normalize(`${track.artist} ${track.title} ${track.collection}`)])),
+    [allTracks],
+  );
 
   const cards: Card[] = useMemo(() => {
     const played = allTracks.filter((t) => (playStats[t.id]?.count ?? 0) > 0);
@@ -116,7 +242,7 @@ export const MusicScreen = ({
   }, [allTracks, collections, playStats, totalTracks, withLyrics, favorites]);
 
   const visible: Track[] = useMemo(() => {
-    const q = normalize(query.trim());
+    const q = normalize(debouncedQuery.trim());
     let base: Track[];
     if (q) {
       base = allTracks;
@@ -141,10 +267,10 @@ export const MusicScreen = ({
       base = collections.find((c) => c.name === view)?.tracks ?? [];
     }
     if (!q) return base;
-    return base.filter((t) => normalize(`${t.artist} ${t.title} ${t.collection}`).includes(q));
-  }, [query, view, collections, allTracks, playStats, favorites]);
+    return base.filter((t) => (searchIndex.get(t.id) ?? '').includes(q));
+  }, [debouncedQuery, view, collections, allTracks, playStats, favorites, searchIndex]);
 
-  const searching = query.trim().length > 0;
+  const searching = debouncedQuery.trim().length > 0;
   const showGrid = view === 'inicio' && !searching;
   const viewTitle =
     view === 'todas'
@@ -158,6 +284,19 @@ export const MusicScreen = ({
           : view === 'recientes'
             ? 'Recientes'
             : view;
+
+  const visibleRef = useRef<Track[]>(visible);
+  useEffect(() => {
+    visibleRef.current = visible;
+  }, [visible]);
+  const onPlayRow = useCallback(
+    (index: number): void => {
+      playTrack(visibleRef.current, index);
+      onOpenPlayer();
+    },
+    [playTrack, onOpenPlayer],
+  );
+  const onOpenCard = useCallback((key: ViewKey): void => setView(key), []);
 
   const chooseFolder = async (): Promise<void> => {
     const uri = await pickMusicDirectory().catch(() => null);
@@ -218,7 +357,7 @@ export const MusicScreen = ({
             <Ionicons name="close-circle" size={18} color={colors.muted} />
           </FocusPressable>
         ) : null}
-        <FocusPressable style={styles.refreshBtn} onPress={() => rescan()} accessibilityLabel="Re-escanear biblioteca">
+        <FocusPressable style={styles.refreshBtn} onPress={() => rescan(true)} accessibilityLabel="Re-escanear biblioteca">
           <Ionicons name="refresh" size={18} color={colors.cyan} />
         </FocusPressable>
       </View>
@@ -234,30 +373,11 @@ export const MusicScreen = ({
           ListHeaderComponent={
             <Text style={styles.sectionTitle}>Tus playlists y colecciones</Text>
           }
-          renderItem={({ item }) => (
-            <FocusPressable
-              style={styles.card}
-              onPress={() => setView(item.key)}
-              accessibilityLabel={`${item.name}, ${item.detail}`}
-            >
-              {item.coverTrack ? (
-                <Cover track={item.coverTrack} size={isTV ? 150 : 132} />
-              ) : (
-                <View style={[styles.cardIcon, { width: isTV ? 150 : 132, height: isTV ? 150 : 132 }]}>
-                  <Ionicons name={item.icon} size={44} color={colors.accent} />
-                </View>
-              )}
-              <View style={styles.cardMeta}>
-                <Ionicons name={item.icon} size={15} color={colors.cyan} />
-                <Text style={styles.cardName} numberOfLines={1}>
-                  {item.name}
-                </Text>
-              </View>
-              <Text style={styles.cardDetail} numberOfLines={1}>
-                {item.detail}
-              </Text>
-            </FocusPressable>
-          )}
+          initialNumToRender={8}
+          maxToRenderPerBatch={6}
+          windowSize={5}
+          removeClippedSubviews
+          renderItem={({ item }) => <CollectionCard item={item} onOpen={onOpenCard} />}
         />
       ) : (
         <>
@@ -282,8 +402,16 @@ export const MusicScreen = ({
             data={visible}
             keyExtractor={(item) => item.id}
             contentContainerStyle={styles.list}
-            initialNumToRender={16}
-            windowSize={9}
+            initialNumToRender={12}
+            maxToRenderPerBatch={8}
+            updateCellsBatchingPeriod={50}
+            windowSize={7}
+            removeClippedSubviews
+            getItemLayout={(_, index) => ({
+              length: isTV ? 80 : 72,
+              offset: (isTV ? 86 : 78) * index,
+              index,
+            })}
             ListEmptyComponent={
               settings.musicDirUri ? (
                 <Text style={styles.emptyText}>
@@ -297,68 +425,19 @@ export const MusicScreen = ({
                 </Text>
               ) : undefined
             }
-            renderItem={({ item, index }) => {
-              const isCurrent = current?.id === item.id;
-              const plays = playStats[item.id]?.count ?? 0;
-              return (
-                <FocusPressable
-                  style={[styles.row, isCurrent && styles.rowCurrent]}
-                  onPress={() => {
-                    playTrack(visible, index);
-                    onOpenPlayer();
-                  }}
-                  accessibilityLabel={`${item.title}, ${item.artist}`}
-                >
-                  <Cover track={item} size={isTV ? 60 : 52} />
-                  <View style={styles.rowMeta}>
-                    <Text style={[styles.rowTitle, isCurrent && styles.rowTitleCurrent]} numberOfLines={1}>
-                      {item.title}
-                    </Text>
-                    <Text style={styles.rowArtist} numberOfLines={1}>
-                      {item.artist} · {item.collection}
-                      {plays > 0 ? ` · ${plays} ${plays === 1 ? 'vez' : 'veces'}` : ''}
-                    </Text>
-                  </View>
-                  <FocusPressable
-                    style={styles.rowAction}
-                    onPress={() => toggleFavorite(item.id)}
-                    accessibilityLabel={isFavorite(item.id) ? `Quitar ${item.title} de favoritos` : `Agregar ${item.title} a favoritos`}
-                  >
-                    <Ionicons
-                      name={isFavorite(item.id) ? 'heart' : 'heart-outline'}
-                      size={21}
-                      color={isFavorite(item.id) ? colors.accent : colors.muted}
-                    />
-                  </FocusPressable>
-                  <FocusPressable
-                    style={styles.rowAction}
-                    onPress={() => playNextInQueue(item)}
-                    accessibilityLabel={`Reproducir ${item.title} a continuación`}
-                  >
-                    <Ionicons name="play-forward-outline" size={20} color={colors.muted} />
-                  </FocusPressable>
-                  <FocusPressable
-                    style={styles.rowAction}
-                    onPress={() => enqueue(item)}
-                    accessibilityLabel={`Agregar ${item.title} a la cola`}
-                  >
-                    <Ionicons name="add-circle-outline" size={21} color={colors.muted} />
-                  </FocusPressable>
-                  {item.lyricsUri ? (
-                    <View style={styles.lyricsBadge}>
-                      <Text style={styles.lyricsBadgeText}>Con letra</Text>
-                    </View>
-                  ) : null}
-                  {isCurrent ? (
-                    <Ionicons
-                      name={playing ? 'volume-high' : 'pause'}
-                      size={20}
-                      color={colors.accent}
-                    />
-                  ) : null}
-                </FocusPressable>
-              );
-            }}
+            renderItem={({ item, index }) => (
+              <TrackRow
+                track={item}
+                index={index}
+                isCurrent={current?.id === item.id}
+                plays={playStats[item.id]?.count ?? 0}
+                favorite={isFavorite(item.id)}
+                onPlay={onPlayRow}
+                onToggleFavorite={toggleFavorite}
+                onPlayNext={playNextInQueue}
+                onEnqueue={enqueue}
+              />
+            )}
           />
         </>
       )}

@@ -1,17 +1,17 @@
 // Piezas visuales compartidas: portada real embebida, botón con
 // foco visible para TV, letra sincronizada y karaoke con barrido.
 
-import React, { useEffect, useRef, useState } from 'react';
+import React, { memo, useCallback, useEffect, useRef, useState } from 'react';
 import {
   Animated,
   Easing,
-  FlatList,
-  Image,
   Pressable,
+  ScrollView,
   StyleSheet,
   Text,
   View,
   type PressableProps,
+  type ScrollViewInstance,
   type StyleProp,
   type ViewStyle,
 } from 'react-native';
@@ -20,7 +20,8 @@ import { Ionicons } from '@expo/vector-icons';
 import { colors, isTV, sizes } from '../theme';
 import type { LyricLine, Track } from '../types';
 import { activeLineIndex } from '../services/lrc';
-import { getCoverUri } from '../services/cover';
+import { Image } from 'expo-image';
+import { peekCoverUri, requestCover } from '../services/cover';
 
 const GRADIENTS: readonly (readonly [string, string])[] = [
   ['#FF2E88', '#7C3AED'],
@@ -32,24 +33,32 @@ const GRADIENTS: readonly (readonly [string, string])[] = [
 
 // Portada real extraída del audio; el degradado con inicial solo
 // aparece mientras carga o si la pista de verdad no trae portada.
-export const Cover = ({
+export const Cover = memo(({
   track,
   size,
 }: {
   track: Track;
   size: number;
 }): React.JSX.Element => {
-  const [loaded, setLoaded] = useState<{ id: string; uri: string | null }>({ id: '', uri: null });
-  const uri = loaded.id === track.id ? loaded.uri : null;
+  const [loaded, setLoaded] = useState<{ id: string; uri: string | null }>(() => ({
+    id: track.id,
+    uri: peekCoverUri(track) ?? null,
+  }));
+  const uri = loaded.id === track.id ? loaded.uri : (peekCoverUri(track) ?? null);
   useEffect(() => {
+    if (peekCoverUri(track) !== undefined) return;
     let alive = true;
-    getCoverUri(track).then((found) => {
+    const request = requestCover(track);
+    request.promise.then((found) => {
       if (alive) setLoaded({ id: track.id, uri: found });
     });
     return () => {
       alive = false;
+      request.release();
     };
-  }, [track]);
+    // Solo el id: el objeto track puede recrearse sin cambiar pista.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [track.id]);
 
   const radius = size * 0.14;
   if (uri) {
@@ -57,7 +66,10 @@ export const Cover = ({
       <Image
         source={{ uri }}
         style={{ width: size, height: size, borderRadius: radius }}
-        resizeMode="cover"
+        contentFit="cover"
+        cachePolicy="memory-disk"
+        recyclingKey={track.id}
+        transition={120}
         accessibilityLabel={`Portada de ${track.title}`}
       />
     );
@@ -74,7 +86,8 @@ export const Cover = ({
       <Ionicons name="musical-note" size={size * 0.42} color="rgba(255,255,255,0.92)" />
     </LinearGradient>
   );
-};
+});
+Cover.displayName = 'Cover';
 
 type FocusPressableProps = PressableProps & {
   style?: StyleProp<ViewStyle>;
@@ -83,7 +96,7 @@ type FocusPressableProps = PressableProps & {
 
 // Pressable con anillo cian al enfocar (control remoto en TV) y
 // escala 0.96 al presionar, como el diseño aprobado.
-export const FocusPressable = ({
+export const FocusPressable = memo(({
   style,
   children,
   onFocus,
@@ -111,12 +124,13 @@ export const FocusPressable = ({
       {children}
     </Pressable>
   );
-};
+});
+FocusPressable.displayName = 'FocusPressable';
 
 // Línea de karaoke con barrido: el color magenta avanza de izquierda
 // a derecha según el tiempo hasta la siguiente línea, con una
 // transición suave de escala/opacidad al activarse.
-const KaraokeLine = ({
+const KaraokeLine = memo(({
   text,
   isActive,
   isNext,
@@ -144,7 +158,7 @@ const KaraokeLine = ({
         toValue: 0,
         duration: 260,
         easing: Easing.out(Easing.quad),
-        useNativeDriver: false,
+        useNativeDriver: true,
       }).start();
       return;
     }
@@ -152,7 +166,7 @@ const KaraokeLine = ({
       toValue: 1,
       duration: 320,
       easing: Easing.out(Easing.back(1.4)),
-      useNativeDriver: false,
+      useNativeDriver: true,
     }).start();
     const span = Math.max(0.6, lineEnd - lineStart);
     const elapsed = Math.min(span, Math.max(0, currentTime - lineStart));
@@ -197,8 +211,86 @@ const KaraokeLine = ({
       </View>
     </Animated.View>
   );
+});
+KaraokeLine.displayName = 'KaraokeLine';
+
+type LyricRowProps = {
+  line: LyricLine;
+  nextTime: number | null;
+  isActive: boolean;
+  isNext: boolean;
+  karaoke: boolean;
+  // Solo la linea activa recibe el tiempo en vivo; las demas no se
+  // re-renderizan con el tick del reproductor.
+  activeTime: number | null;
+  duration: number;
+  playing: boolean;
+  onSeekLine?: (seconds: number) => void;
+  onShareLine?: (text: string) => void;
+  onLayoutY: (time: number, y: number) => void;
 };
 
+const LyricRow = memo(({
+  line,
+  nextTime,
+  isActive,
+  isNext,
+  karaoke,
+  activeTime,
+  duration,
+  playing,
+  onSeekLine,
+  onShareLine,
+  onLayoutY,
+}: LyricRowProps): React.JSX.Element => (
+  <Pressable
+    onPress={onSeekLine ? () => onSeekLine(line.time) : undefined}
+    onLongPress={onShareLine ? () => onShareLine(line.text) : undefined}
+    onLayout={(e) => onLayoutY(line.time, e.nativeEvent.layout.y)}
+    style={styles.lyricRow}
+    accessibilityLabel={`Ir a: ${line.text}. Mantén presionado para compartir esta línea`}
+  >
+    {karaoke ? (
+      <KaraokeLine
+        text={line.text}
+        isActive={isActive}
+        isNext={isNext}
+        lineStart={line.time}
+        lineEnd={nextTime ?? (duration > 0 ? duration : line.time + 4)}
+        currentTime={activeTime ?? line.time}
+        playing={playing}
+      />
+    ) : (
+      <View style={styles.lyricLineWrap}>
+        <Text
+          style={[
+            styles.lyricLine,
+            styles.lyricLineFlex,
+            isActive && styles.lyricActive,
+            isNext && styles.lyricNext,
+          ]}
+        >
+          {line.text}
+        </Text>
+        {isActive && onShareLine ? (
+          <Pressable
+            onPress={() => onShareLine(line.text)}
+            style={styles.shareBtn}
+            accessibilityLabel="Compartir esta línea de letra"
+          >
+            <Ionicons name="share-outline" size={18} color={colors.cyan} />
+          </Pressable>
+        ) : null}
+      </View>
+    )}
+  </Pressable>
+));
+LyricRow.displayName = 'LyricRow';
+
+// Letra completa con ScrollView y filas mapeadas (~50-100 lineas):
+// sin VirtualizedList anidada dentro del ScrollView del reproductor
+// (era el Console Error de la captura) y con scroll programatico
+// por offsets medidos en onLayout.
 export const LyricsView = ({
   lines,
   currentTime,
@@ -216,18 +308,25 @@ export const LyricsView = ({
   onSeekLine?: (seconds: number) => void;
   onShareLine?: (text: string) => void;
 }): React.JSX.Element => {
-  const listRef = useRef<FlatList<LyricLine>>(null);
+  const scrollRef = useRef<ScrollViewInstance>(null);
+  const offsetsRef = useRef(new Map<number, number>());
+  const viewportRef = useRef(0);
   const active = activeLineIndex(lines, currentTime);
-  const rowEstimate = karaoke ? sizes.karaokeFont * 1.9 : isTV ? 64 : 52;
+  const activeTime = lines[active]?.time;
+
+  const onLayoutY = useCallback((time: number, y: number): void => {
+    offsetsRef.current.set(time, y);
+  }, []);
 
   useEffect(() => {
-    if (active < 0) return;
-    listRef.current?.scrollToIndex({
-      index: active,
-      viewPosition: 0.42,
+    if (activeTime === undefined) return;
+    const y = offsetsRef.current.get(activeTime);
+    if (y === undefined) return;
+    scrollRef.current?.scrollTo({
+      y: Math.max(0, y - viewportRef.current * 0.42),
       animated: true,
     });
-  }, [active]);
+  }, [activeTime]);
 
   if (lines.length === 0) {
     return (
@@ -238,79 +337,30 @@ export const LyricsView = ({
   }
 
   return (
-    <FlatList
-      ref={listRef}
-      data={lines}
-      // Sin extraData, FlatList no re-renderiza las filas cuando solo
-      // cambia la línea activa: la letra se veía congelada.
-      extraData={`${active}-${playing}`}
-      keyExtractor={(item, index) => `${item.time}-${index}`}
+    <ScrollView
+      ref={scrollRef}
       showsVerticalScrollIndicator={false}
+      nestedScrollEnabled
+      onLayout={(e) => { viewportRef.current = e.nativeEvent.layout.height; }}
       contentContainerStyle={styles.lyricsContent}
-      initialNumToRender={24}
-      windowSize={9}
-      onScrollToIndexFailed={(info) => {
-        // Filas de alto variable: sin getItemLayout el salto puede
-        // fallar; se acerca por offset estimado y se reintenta.
-        listRef.current?.scrollToOffset({
-          offset: Math.max(0, info.index * rowEstimate - rowEstimate * 2),
-          animated: true,
-        });
-        setTimeout(() => {
-          listRef.current?.scrollToIndex({
-            index: info.index,
-            viewPosition: 0.42,
-            animated: true,
-          });
-        }, 350);
-      }}
-      renderItem={({ item, index }) => {
-        const isActive = index === active;
-        const isNext = index === active + 1;
-        return (
-          <Pressable
-            onPress={onSeekLine ? () => onSeekLine(item.time) : undefined}
-            onLongPress={onShareLine ? () => onShareLine(item.text) : undefined}
-            style={styles.lyricRow}
-            accessibilityLabel={`Ir a: ${item.text}. Mantén presionado para compartir esta línea`}
-          >
-            {karaoke ? (
-              <KaraokeLine
-                text={item.text}
-                isActive={isActive}
-                isNext={isNext}
-                lineStart={item.time}
-                lineEnd={lines[index + 1]?.time ?? (duration > 0 ? duration : item.time + 4)}
-                currentTime={currentTime}
-                playing={playing}
-              />
-            ) : (
-              <View style={styles.lyricLineWrap}>
-                <Text
-                  style={[
-                    styles.lyricLine,
-                    styles.lyricLineFlex,
-                    isActive && styles.lyricActive,
-                    isNext && styles.lyricNext,
-                  ]}
-                >
-                  {item.text}
-                </Text>
-                {isActive && onShareLine ? (
-                  <Pressable
-                    onPress={() => onShareLine(item.text)}
-                    style={styles.shareBtn}
-                    accessibilityLabel="Compartir esta línea de letra"
-                  >
-                    <Ionicons name="share-outline" size={18} color={colors.cyan} />
-                  </Pressable>
-                ) : null}
-              </View>
-            )}
-          </Pressable>
-        );
-      }}
-    />
+    >
+      {lines.map((line, index) => (
+        <LyricRow
+          key={`${line.time}-${index}`}
+          line={line}
+          nextTime={lines[index + 1]?.time ?? null}
+          isActive={index === active}
+          isNext={index === active + 1}
+          karaoke={karaoke}
+          activeTime={index === active ? currentTime : null}
+          duration={duration}
+          playing={playing}
+          onSeekLine={onSeekLine}
+          onShareLine={onShareLine}
+          onLayoutY={onLayoutY}
+        />
+      ))}
+    </ScrollView>
   );
 };
 

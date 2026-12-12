@@ -45,6 +45,8 @@ export const DownloadsScreen = (): React.JSX.Element => {
   const [busy, setBusy] = useState(false);
   const [imported, setImported] = useState<number | null>(null);
   const cleanupRef = useRef<(() => void) | null>(null);
+  const pendingLinesRef = useRef<string[]>([]);
+  const linesTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => () => cleanupRef.current?.(), []);
 
@@ -55,7 +57,7 @@ export const DownloadsScreen = (): React.JSX.Element => {
       try {
         const count = await importJobFiles(baseUrl, detail);
         setImported(count);
-        await rescan();
+        await rescan(true);
       } catch {
         setError('El job terminó, pero no se pudieron importar los archivos a la biblioteca.');
       }
@@ -94,7 +96,17 @@ export const DownloadsScreen = (): React.JSX.Element => {
       id,
       (event) => {
         if (event.type === 'line') {
-          setLines((prev) => [...prev.slice(-60), event.text]);
+          // Agrupadas: el servidor puede mandar muchas lineas por
+          // segundo y cada setState re-renderiza la pantalla.
+          pendingLinesRef.current.push(event.text);
+          if (!linesTimerRef.current) {
+            linesTimerRef.current = setTimeout(() => {
+              linesTimerRef.current = null;
+              const batch = pendingLinesRef.current;
+              pendingLinesRef.current = [];
+              setLines((prev) => [...prev, ...batch].slice(-60));
+            }, 500);
+          }
         } else if (event.type === 'track') {
           setJob((prev) => {
             if (!prev) return prev;
@@ -258,6 +270,10 @@ export const DownloadsScreen = (): React.JSX.Element => {
 
       <FlatList
         data={job?.tracks ?? []}
+        initialNumToRender={16}
+        maxToRenderPerBatch={10}
+        windowSize={7}
+        removeClippedSubviews
         keyExtractor={(item, index) => `${item.title}-${index}`}
         contentContainerStyle={styles.list}
         renderItem={({ item }) => {

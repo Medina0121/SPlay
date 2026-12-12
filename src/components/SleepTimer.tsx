@@ -5,7 +5,7 @@ import React from 'react';
 import { StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { colors, sizes } from '../theme';
-import { useApp } from '../state/AppProvider';
+import { useApp, useProgress } from '../state/AppProvider';
 import { FocusPressable } from './ui';
 
 const OPTIONS = [5, 10, 15, 30, 45, 60];
@@ -15,15 +15,16 @@ const formatRemaining = (sec: number): string =>
 
 export const SleepTimerControl = (): React.JSX.Element => {
   const app = useApp();
-  const active = app.sleepMode !== 'off';
+  const progress = useProgress();
+  const active = progress.sleepMode !== 'off';
   return (
     <View style={styles.wrap}>
       <View style={styles.head}>
         <Ionicons name="moon" size={16} color={active ? colors.cyan : colors.muted} />
         <Text style={styles.title}>Temporizador de sueño</Text>
-        {app.sleepMode === 'minutes' && app.sleepRemainingSec !== null ? (
-          <Text style={styles.countdown}>pausa en {formatRemaining(app.sleepRemainingSec)}</Text>
-        ) : app.sleepMode === 'endOfTrack' ? (
+        {progress.sleepMode === 'minutes' && progress.sleepRemainingSec !== null ? (
+          <Text style={styles.countdown}>pausa en {formatRemaining(progress.sleepRemainingSec)}</Text>
+        ) : progress.sleepMode === 'endOfTrack' ? (
           <Text style={styles.countdown}>pausa al terminar esta canción</Text>
         ) : null}
       </View>
@@ -39,7 +40,7 @@ export const SleepTimerControl = (): React.JSX.Element => {
           </FocusPressable>
         ))}
         <FocusPressable
-          style={[styles.chip, app.sleepMode === 'endOfTrack' && styles.chipActive]}
+          style={[styles.chip, progress.sleepMode === 'endOfTrack' && styles.chipActive]}
           onPress={app.setSleepEndOfTrack}
           accessibilityLabel="Pausar al terminar la canción actual"
         >

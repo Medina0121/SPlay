@@ -12,8 +12,12 @@ import { Directory, File, Paths } from 'expo-file-system';
 import { readAsStringAsync, writeAsStringAsync, getInfoAsync } from 'expo-file-system/legacy';
 import type { Track } from '../types';
 
-const HEADER_BYTES = 2 * 1024 * 1024;
-const TAIL_BYTES = 2 * 1024 * 1024;
+// Lectura por tramos crecientes: la mayoria de portadas (JPEG de
+// Spotify ~50-150KB, en base64 dentro de OpusTags) cabe en el primer
+// tramo; solo se lee mas si no aparecio. Antes se leian 2MB en
+// base64 por cancion visible: eso saturaba el hilo JS.
+const HEADER_STAGES = [192 * 1024, 640 * 1024, 1536 * 1024];
+const TAIL_BYTES = 768 * 1024;
 const MAX_COVER_BYTES = 3 * 1024 * 1024;
 
 // --- base64 <-> bytes sin depender de atob/btoa de Hermes ---
@@ -22,20 +26,38 @@ const B64_REV = new Map([...B64].map((c, i) => [c, i]));
 
 export const base64ToBytes = (b64: string): Uint8Array => {
   const clean = b64.replace(/[^A-Za-z0-9+/=]/g, '');
-  const out: number[] = [];
-  for (let i = 0; i < clean.length; i += 4) {
+  // atob nativo (Hermes) decodifica fuera del bucle JS; el respaldo
+  // escribe en un Uint8Array preasignado, sin push por byte.
+  if (typeof globalThis.atob === 'function') {
+    const bin = globalThis.atob(clean);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+  const len = Math.floor(clean.length / 4) * 3;
+  const out = new Uint8Array(len);
+  let o = 0;
+  for (let i = 0; i + 3 < clean.length; i += 4) {
     const a = B64_REV.get(clean[i]) ?? 0;
     const b = B64_REV.get(clean[i + 1]) ?? 0;
     const c = clean[i + 2] === '=' ? -1 : (B64_REV.get(clean[i + 2]) ?? 0);
     const d = clean[i + 3] === '=' ? -1 : (B64_REV.get(clean[i + 3]) ?? 0);
-    out.push((a << 2) | (b >> 4));
-    if (c >= 0) out.push(((b & 15) << 4) | (c >> 2));
-    if (d >= 0) out.push(((c & 3) << 6) | d);
+    out[o++] = (a << 2) | (b >> 4);
+    if (c >= 0) out[o++] = ((b & 15) << 4) | (c >> 2);
+    if (d >= 0) out[o++] = ((c & 3) << 6) | d;
   }
-  return Uint8Array.from(out);
+  return out.subarray(0, o);
 };
 
 export const bytesToBase64 = (bytes: Uint8Array): string => {
+  if (typeof globalThis.btoa === 'function') {
+    let bin = '';
+    const CHUNK = 0x8000;
+    for (let i = 0; i < bytes.length; i += CHUNK) {
+      bin += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
+    }
+    return globalThis.btoa(bin);
+  }
   let out = '';
   for (let i = 0; i < bytes.length; i += 3) {
     const a = bytes[i];
@@ -52,8 +74,17 @@ const u32be = (b: Uint8Array, o: number): number =>
   ((b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]) >>> 0;
 const u32le = (b: Uint8Array, o: number): number =>
   (b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24)) >>> 0;
-const ascii = (b: Uint8Array, o: number, len: number): string =>
-  String.fromCharCode(...b.subarray(o, o + len));
+// Por tramos: expandir de golpe el base64 completo de una portada
+// (100k+ caracteres) con spread revienta/tarda en Hermes; era la
+// causa de que solo cargaran las portadas chicas.
+const ascii = (b: Uint8Array, o: number, len: number): string => {
+  let out = '';
+  const end = Math.min(b.length, o + len);
+  for (let i = o; i < end; i += 8192) {
+    out += String.fromCharCode(...b.subarray(i, Math.min(end, i + 8192)));
+  }
+  return out;
+};
 const findAscii = (b: Uint8Array, needle: string, from = 0): number => {
   outer: for (let i = from; i + needle.length <= b.length; i++) {
     for (let j = 0; j < needle.length; j++) {
@@ -93,43 +124,52 @@ const parsePictureBlock = (b: Uint8Array): CoverData | null => {
 // Ogg (Opus/Vorbis): reensambla paquetes de las primeras páginas y
 // busca METADATA_BLOCK_PICTURE en el paquete de comentarios.
 const parseOgg = (b: Uint8Array): CoverData | null => {
+  // Solo interesan los dos primeros paquetes (identificacion y
+  // comentarios con la portada); no se reensambla audio. Los
+  // segmentos se guardan como vistas, sin copiar byte por byte.
   const packets: Uint8Array[] = [];
-  let current: number[] = [];
+  let chunks: Uint8Array[] = [];
+  let chunksLen = 0;
   let o = 0;
-  while (o + 27 <= b.length && packets.length < 4) {
+  while (o + 27 <= b.length && packets.length < 2) {
     if (ascii(b, o, 4) !== 'OggS') break;
     const segments = b[o + 26];
     if (o + 27 + segments > b.length) break;
-    let p = o + 27 + segments;
-    for (let s = 0; s < segments; s++) {
+    let pos = o + 27 + segments;
+    for (let s = 0; s < segments && packets.length < 2; s++) {
       const len = b[o + 27 + s];
-      for (let i = 0; i < len && p + i < b.length; i++) current.push(b[p + i]);
-      p += len;
+      const slice = b.subarray(pos, Math.min(b.length, pos + len));
+      chunks.push(slice);
+      chunksLen += slice.length;
+      pos += len;
       if (len < 255) {
-        packets.push(Uint8Array.from(current));
-        current = [];
+        const packet = new Uint8Array(chunksLen);
+        let at = 0;
+        for (const c of chunks) { packet.set(c, at); at += c.length; }
+        packets.push(packet);
+        chunks = [];
+        chunksLen = 0;
       }
     }
-    o = p;
+    o = pos;
   }
   for (const packet of packets) {
     const text = ascii(packet, 0, Math.min(packet.length, 64));
     if (!text.startsWith('OpusTags') && !text.includes('vorbis')) continue;
-    // Comentarios Vorbis: vendor + conteo + entradas len+texto.
-    let p = text.startsWith('OpusTags') ? 8 : 7;
-    if (p + 8 > packet.length) continue;
-    p += 4 + u32le(packet, p);
-    if (p + 4 > packet.length) continue;
-    const count = u32le(packet, p); p += 4;
-    for (let i = 0; i < count && p + 4 <= packet.length; i++) {
-      const len = u32le(packet, p); p += 4;
-      if (p + len > packet.length) break;
-      const entry = ascii(packet, p, Math.min(len, 26)).toLowerCase();
+    let pos = text.startsWith('OpusTags') ? 8 : 7;
+    if (pos + 8 > packet.length) continue;
+    pos += 4 + u32le(packet, pos);
+    if (pos + 4 > packet.length) continue;
+    const count = u32le(packet, pos); pos += 4;
+    for (let i = 0; i < count && pos + 4 <= packet.length; i++) {
+      const len = u32le(packet, pos); pos += 4;
+      if (pos + len > packet.length) break;
+      const entry = ascii(packet, pos, Math.min(len, 26)).toLowerCase();
       if (entry.startsWith('metadata_block_picture=')) {
-        const b64 = ascii(packet, p + 23, len - 23);
+        const b64 = ascii(packet, pos + 23, len - 23);
         return parsePictureBlock(base64ToBytes(b64));
       }
-      p += len;
+      pos += len;
     }
   }
   return null;
@@ -230,72 +270,149 @@ const hashKey = (s: string): string => {
   return `${h1.toString(16)}${h2.toString(16)}`;
 };
 
-const coversDir = (): Directory => new Directory(Paths.cache, 'splay-covers');
+// v2: la v1 enveneno negativos (.none) de portadas que fallaron
+// por el bug de ascii()/lectura truncada; se ignora esa carpeta.
+const coversDir = (): Directory => new Directory(Paths.cache, 'splay-covers-v2');
 
 const memoryCache = new Map<string, string | null>();
-const pending = new Map<string, Promise<string | null>>();
 
-// Cola acotada: máximo 2 extracciones a la vez.
+type CoverResult = { uri: string | null; conclusive: boolean };
+type PendingJob = {
+  promise: Promise<string | null>;
+  refs: number;
+  started: boolean;
+  cancelled: boolean;
+  resolve: (uri: string | null) => void;
+  run: () => Promise<CoverResult>;
+};
+const pending = new Map<string, PendingJob>();
+
+// Cola acotada con prioridad a lo ultimo pedido (lo visible tras
+// scroll rapido) y cancelacion de lo que ya nadie mira.
+const MAX_ACTIVE = 3;
 let activeJobs = 0;
-const waiters: (() => void)[] = [];
-const withSlot = async <T>(job: () => Promise<T>): Promise<T> => {
-  if (activeJobs >= 2) await new Promise<void>((resolve) => waiters.push(resolve));
-  activeJobs++;
-  try {
-    return await job();
-  } finally {
-    activeJobs--;
-    waiters.shift()?.();
+const queue: PendingJob[] = [];
+
+const pumpQueue = (): void => {
+  while (activeJobs < MAX_ACTIVE && queue.length > 0) {
+    const job = queue.pop() as PendingJob;
+    if (job.cancelled) continue;
+    job.started = true;
+    activeJobs++;
+    job.run()
+      .catch((): CoverResult => ({ uri: null, conclusive: false }))
+      .then((result) => {
+        job.resolve(result.uri);
+      })
+      .finally(() => {
+        activeJobs--;
+        pumpQueue();
+      });
   }
 };
 
-const extractAndCache = async (track: Track, key: string): Promise<string | null> => {
+const extractAndCache = async (track: Track, key: string): Promise<CoverResult> => {
   const dir = coversDir();
   if (!dir.exists) dir.create({ intermediates: true });
   const jpg = new File(dir, `${key}.jpg`);
   const png = new File(dir, `${key}.png`);
   const none = new File(dir, `${key}.none`);
-  if (jpg.exists) return jpg.uri;
-  if (png.exists) return png.uri;
-  if (none.exists) return null;
+  if (jpg.exists) return { uri: jpg.uri, conclusive: true };
+  if (png.exists) return { uri: png.uri, conclusive: true };
+  if (none.exists) return { uri: null, conclusive: true };
 
-  const head = await readRange(track.uri, 0, HEADER_BYTES);
-  let cover = extractCover(head, null);
-  if (!cover && /\.(m4a|mp4)$/i.test(track.fileName)) {
-    const info = await getInfoAsync(track.uri).catch(() => null);
-    const size = info && info.exists ? info.size : 0;
-    if (size > HEADER_BYTES) {
-      const tail = await readRange(track.uri, size - TAIL_BYTES, TAIL_BYTES);
-      cover = extractCover(head, tail);
-    }
+  const info = await getInfoAsync(track.uri).catch(() => null);
+  const size = info && info.exists ? info.size : 0;
+
+  // Tramos crecientes: se lee solo el delta y se concatena.
+  let head = new Uint8Array(0);
+  let cover: CoverData | null = null;
+  let reachedEof = false;
+  for (const stage of HEADER_STAGES) {
+    const target = size > 0 ? Math.min(stage, size) : stage;
+    if (target <= head.length) { reachedEof = size > 0 && head.length >= size; break; }
+    const delta = await readRange(track.uri, head.length, target - head.length);
+    const merged = new Uint8Array(head.length + delta.length);
+    merged.set(head); merged.set(delta, head.length);
+    head = merged;
+    if (delta.length < target - (head.length - delta.length)) reachedEof = true;
+    cover = extractCover(head, null);
+    if (cover) break;
+    if (reachedEof || (size > 0 && head.length >= size)) { reachedEof = true; break; }
+  }
+  if (!cover && /\.(m4a|mp4)$/i.test(track.fileName) && size > head.length) {
+    const tail = await readRange(track.uri, size - Math.min(TAIL_BYTES, size), Math.min(TAIL_BYTES, size));
+    cover = extractCover(head, tail);
+    reachedEof = true;
   }
   if (!cover) {
-    await writeAsStringAsync(none.uri, 'sin portada').catch(() => undefined);
-    return null;
+    // Negativo en disco SOLO si se leyo todo lo relevante: si la
+    // portada pudiera estar mas alla del ultimo tramo, no se
+    // envenena; se reintentara en otra sesion.
+    if (reachedEof) {
+      await writeAsStringAsync(none.uri, 'sin portada').catch(() => undefined);
+      return { uri: null, conclusive: true };
+    }
+    return { uri: null, conclusive: false };
   }
   const target = cover.mime === 'image/png' ? png : jpg;
   await writeAsStringAsync(target.uri, bytesToBase64(cover.bytes), { encoding: 'base64' });
-  return target.uri;
+  return { uri: target.uri, conclusive: true };
+};
+
+// URI ya resuelta en memoria, para pintar sin parpadeo ni efecto.
+export const peekCoverUri = (track: Track): string | null | undefined =>
+  memoryCache.get(hashKey(track.id));
+
+// Pide la portada; release() al desmontar cancela el trabajo si
+// aun estaba en cola y nadie mas lo espera.
+export const requestCover = (
+  track: Track,
+): { promise: Promise<string | null>; release: () => void } => {
+  const key = hashKey(track.id);
+  const mem = memoryCache.get(key);
+  if (mem !== undefined) return { promise: Promise.resolve(mem), release: () => undefined };
+  let job = pending.get(key);
+  if (!job) {
+    let resolveJob: (uri: string | null) => void = () => undefined;
+    const promise = new Promise<string | null>((resolve) => { resolveJob = resolve; });
+    job = {
+      promise,
+      refs: 0,
+      started: false,
+      cancelled: false,
+      resolve: resolveJob,
+      run: async () => {
+        const result = await extractAndCache(track, key);
+        if (result.uri || result.conclusive) memoryCache.set(key, result.uri);
+        pending.delete(key);
+        return result;
+      },
+    };
+    pending.set(key, job);
+    queue.push(job);
+    pumpQueue();
+  }
+  job.refs++;
+  let released = false;
+  return {
+    promise: job.promise,
+    release: () => {
+      if (released || !job) return;
+      released = true;
+      job.refs--;
+      if (job.refs <= 0 && !job.started && !job.cancelled) {
+        job.cancelled = true;
+        pending.delete(key);
+        job.resolve(null);
+      }
+    },
+  };
 };
 
 // URI local de la portada real de la pista, o null si no trae.
-// Cacheada en memoria y disco; negativo también se recuerda.
-export const getCoverUri = (track: Track): Promise<string | null> => {
-  const key = hashKey(track.id);
-  const mem = memoryCache.get(key);
-  if (mem !== undefined) return Promise.resolve(mem);
-  const running = pending.get(key);
-  if (running) return running;
-  const job = withSlot(() => extractAndCache(track, key))
-    .catch(() => null)
-    .then((uri) => {
-      memoryCache.set(key, uri);
-      pending.delete(key);
-      return uri;
-    });
-  pending.set(key, job);
-  return job;
-};
+export const getCoverUri = (track: Track): Promise<string | null> =>
+  requestCover(track).promise;
 
 // Paleta para el fondo del reproductor. Sin decodificador de
 // píxeles en JS dentro de Expo Go, el tono se deriva de forma

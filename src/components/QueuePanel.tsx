@@ -36,6 +36,10 @@ export const QueuePanel = ({
           </View>
           <FlatList
             data={app.queue}
+            initialNumToRender={14}
+            maxToRenderPerBatch={10}
+            windowSize={7}
+            removeClippedSubviews
             keyExtractor={(item, index) => `${item.id}-${index}`}
             extraData={app.currentIndex}
             contentContainerStyle={styles.list}

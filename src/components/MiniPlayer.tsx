@@ -4,7 +4,7 @@ import React from 'react';
 import { StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { colors, isTV, pct, sizes } from '../theme';
-import { useApp } from '../state/AppProvider';
+import { useApp, useProgress } from '../state/AppProvider';
 import { Cover, FocusPressable } from './ui';
 
 export const MiniPlayer = ({
@@ -12,7 +12,8 @@ export const MiniPlayer = ({
 }: {
   onOpen: () => void;
 }): React.JSX.Element | null => {
-  const { current, playing, togglePlay, next, currentTime, duration, isFavorite, toggleFavorite } = useApp();
+  const { current, togglePlay, next, isFavorite, toggleFavorite } = useApp();
+  const { playing, currentTime, duration } = useProgress();
   if (!current) return null;
   const progress = duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0;
 

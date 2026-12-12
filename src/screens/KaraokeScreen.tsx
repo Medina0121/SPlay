@@ -5,7 +5,7 @@ import React, { useMemo, useState } from 'react';
 import { FlatList, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { colors, isTV, pct, sizes } from '../theme';
-import { useApp } from '../state/AppProvider';
+import { useApp, useProgress } from '../state/AppProvider';
 import { useLyrics } from '../state/useLyrics';
 import { Cover, FocusPressable, LyricsView } from '../components/ui';
 import { activeLineIndex } from '../services/lrc';
@@ -20,6 +20,7 @@ export const KaraokeScreen = ({
   onExit: () => void;
 }): React.JSX.Element => {
   const app = useApp();
+  const progressState = useProgress();
   const [choosing, setChoosing] = useState(false);
   // Modo fiesta: en TV entra solo; en celular se activa con botón.
   const [party, setParty] = useState(isTV);
@@ -29,7 +30,7 @@ export const KaraokeScreen = ({
     [app.collections],
   );
   const progress =
-    app.duration > 0 ? Math.min(100, (app.currentTime / app.duration) * 100) : 0;
+    progressState.duration > 0 ? Math.min(100, (progressState.currentTime / progressState.duration) * 100) : 0;
 
   // Sin canción con letra en reproducción: elegir una para cantar.
   if (choosing || !app.current || lines.length === 0) {
@@ -46,6 +47,10 @@ export const KaraokeScreen = ({
         ) : null}
         <FlatList
           data={withLyrics}
+          initialNumToRender={12}
+          maxToRenderPerBatch={8}
+          windowSize={7}
+          removeClippedSubviews
           keyExtractor={(item) => item.id}
           contentContainerStyle={styles.list}
           ListEmptyComponent={
@@ -75,7 +80,7 @@ export const KaraokeScreen = ({
     );
   }
 
-  const activeLine = lines[activeLineIndex(lines, app.currentTime)];
+  const activeLine = lines[activeLineIndex(lines, progressState.currentTime)];
   const nextTrack = app.nextInQueue;
 
   return (
@@ -115,9 +120,9 @@ export const KaraokeScreen = ({
           <View style={styles.partyLyrics}>
             <LyricsView
               lines={lines}
-              currentTime={app.currentTime}
-              duration={app.duration}
-              playing={app.playing}
+              currentTime={progressState.currentTime}
+              duration={progressState.duration}
+              playing={progressState.playing}
               karaoke
               onSeekLine={app.seekTo}
               onShareLine={(text) =>
@@ -134,9 +139,9 @@ export const KaraokeScreen = ({
           <View style={styles.lyricsBox}>
             <LyricsView
               lines={lines}
-              currentTime={app.currentTime}
-              duration={app.duration}
-              playing={app.playing}
+              currentTime={progressState.currentTime}
+              duration={progressState.duration}
+              playing={progressState.playing}
               karaoke
               onSeekLine={app.seekTo}
               onShareLine={(text) =>
@@ -150,9 +155,9 @@ export const KaraokeScreen = ({
         <FocusPressable
           style={styles.playBtn}
           onPress={app.togglePlay}
-          accessibilityLabel={app.playing ? 'Pausar' : 'Reproducir'}
+          accessibilityLabel={progressState.playing ? 'Pausar' : 'Reproducir'}
         >
-          <Ionicons name={app.playing ? 'pause' : 'play'} size={34} color={colors.text} />
+          <Ionicons name={progressState.playing ? 'pause' : 'play'} size={34} color={colors.text} />
         </FocusPressable>
         <FocusPressable
           style={styles.exitBtn}

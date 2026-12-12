@@ -106,7 +106,7 @@ export const SettingsScreen = (): React.JSX.Element => {
           <Ionicons name="folder-open-outline" size={18} color={colors.cyan} />
           <Text style={styles.secondaryBtnText}>Elegir carpeta</Text>
         </FocusPressable>
-        <FocusPressable style={styles.secondaryBtn} onPress={() => app.rescan()}>
+        <FocusPressable style={styles.secondaryBtn} onPress={() => app.rescan(true)}>
           <Ionicons name="refresh" size={18} color={colors.cyan} />
           <Text style={styles.secondaryBtnText}>Re-escanear</Text>
         </FocusPressable>

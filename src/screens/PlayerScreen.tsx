@@ -2,7 +2,7 @@
 // portada real, controles, progreso y letra estilo Spotify
 // (tarjeta chica en vivo que se expande al tocarla).
 
-import React, { useEffect, useState } from 'react';
+import React, { memo, useEffect, useState } from 'react';
 import {
   Animated,
   AppState,
@@ -16,7 +16,7 @@ import {
 import { LinearGradient } from 'expo-linear-gradient';
 import { Ionicons } from '@expo/vector-icons';
 import { colors, isTV, pct, sizes } from '../theme';
-import { useApp } from '../state/AppProvider';
+import { useApp, useProgress } from '../state/AppProvider';
 import { useLyrics } from '../state/useLyrics';
 import { activeLineIndex, formatTime } from '../services/lrc';
 import { getCoverPalette } from '../services/palette';
@@ -28,7 +28,7 @@ import { Cover, FocusPressable, LyricsPreview, LyricsView } from '../components/
 // Degradado de fondo que se mueve lento y con rumbo variable:
 // dos capas que se cruzan y derivan, sin marear ni gastar batería.
 // Se pausa cuando la app no está en primer plano.
-const LivingBackground = ({
+const LivingBackground = memo(({
   palette,
 }: {
   palette: readonly [string, string, string];
@@ -107,7 +107,8 @@ const LivingBackground = ({
       />
     </View>
   );
-};
+});
+LivingBackground.displayName = 'LivingBackground';
 
 export const PlayerScreen = ({
   onClose,
@@ -117,6 +118,7 @@ export const PlayerScreen = ({
   onKaraoke: () => void;
 }): React.JSX.Element => {
   const app = useApp();
+  const progressState = useProgress();
   const [lyricsFor, setLyricsFor] = useState<string | null>(null);
   const [queueOpen, setQueueOpen] = useState(false);
   const [sleepOpen, setSleepOpen] = useState(false);
@@ -154,8 +156,8 @@ export const PlayerScreen = ({
     );
   }
 
-  const progress = app.duration > 0 ? Math.min(100, (app.currentTime / app.duration) * 100) : 0;
-  const activeLine = lines[activeLineIndex(lines, app.currentTime)];
+  const progress = progressState.duration > 0 ? Math.min(100, (progressState.currentTime / progressState.duration) * 100) : 0;
+  const activeLine = lines[activeLineIndex(lines, progressState.currentTime)];
   const shareActiveLine = (): void => {
     if (activeLine) shareLyricLine(activeLine.text, current).catch(() => undefined);
   };
@@ -204,9 +206,9 @@ export const PlayerScreen = ({
             </View>
             <LyricsView
               lines={lines}
-              currentTime={app.currentTime}
-              duration={app.duration}
-              playing={app.playing}
+              currentTime={progressState.currentTime}
+              duration={progressState.duration}
+              playing={progressState.playing}
               onSeekLine={app.seekTo}
               onShareLine={(text) => shareLyricLine(text, current).catch(() => undefined)}
             />
@@ -229,8 +231,8 @@ export const PlayerScreen = ({
           style={styles.progressTouch}
           onLayout={(e) => setBarWidth(e.nativeEvent.layout.width)}
           onPress={(e) => {
-            if (barWidth > 0 && app.duration > 0) {
-              app.seekTo((e.nativeEvent.locationX / barWidth) * app.duration);
+            if (barWidth > 0 && progressState.duration > 0) {
+              app.seekTo((e.nativeEvent.locationX / barWidth) * progressState.duration);
             }
           }}
           accessibilityLabel="Barra de progreso"
@@ -240,8 +242,8 @@ export const PlayerScreen = ({
           </View>
         </Pressable>
         <View style={styles.times}>
-          <Text style={styles.time}>{formatTime(app.currentTime)}</Text>
-          <Text style={styles.time}>{formatTime(app.duration)}</Text>
+          <Text style={styles.time}>{formatTime(progressState.currentTime)}</Text>
+          <Text style={styles.time}>{formatTime(progressState.duration)}</Text>
         </View>
 
         <View style={styles.controls}>
@@ -255,8 +257,8 @@ export const PlayerScreen = ({
           <FocusPressable style={styles.iconBtn} onPress={app.previous} accessibilityLabel="Anterior">
             <Ionicons name="play-skip-back" size={32} color={colors.text} />
           </FocusPressable>
-          <FocusPressable style={styles.playBtn} onPress={app.togglePlay} accessibilityLabel={app.playing ? 'Pausar' : 'Reproducir'}>
-            <Ionicons name={app.playing ? 'pause' : 'play'} size={38} color={colors.text} />
+          <FocusPressable style={styles.playBtn} onPress={app.togglePlay} accessibilityLabel={progressState.playing ? 'Pausar' : 'Reproducir'}>
+            <Ionicons name={progressState.playing ? 'pause' : 'play'} size={38} color={colors.text} />
           </FocusPressable>
           <FocusPressable style={styles.iconBtn} onPress={() => app.next()} accessibilityLabel="Siguiente">
             <Ionicons name="play-skip-forward" size={32} color={colors.text} />
@@ -297,11 +299,11 @@ export const PlayerScreen = ({
             onPress={() => setSleepOpen((v) => !v)}
             accessibilityLabel="Temporizador de sueño"
           >
-            <Ionicons name="moon" size={15} color={app.sleepMode !== 'off' ? colors.cyan : colors.muted} />
+            <Ionicons name="moon" size={15} color={progressState.sleepMode !== 'off' ? colors.cyan : colors.muted} />
             <Text style={styles.smallBtnText}>
-              {app.sleepMode === 'minutes' && app.sleepRemainingSec !== null
-                ? `Sueño ${Math.floor(app.sleepRemainingSec / 60)}:${String(app.sleepRemainingSec % 60).padStart(2, '0')}`
-                : app.sleepMode === 'endOfTrack'
+              {progressState.sleepMode === 'minutes' && progressState.sleepRemainingSec !== null
+                ? `Sueño ${Math.floor(progressState.sleepRemainingSec / 60)}:${String(progressState.sleepRemainingSec % 60).padStart(2, '0')}`
+                : progressState.sleepMode === 'endOfTrack'
                   ? 'Sueño: fin'
                   : 'Sueño'}
             </Text>
@@ -313,14 +315,14 @@ export const PlayerScreen = ({
           </View>
         ) : null}
         <View style={styles.seekRow}>
-          <FocusPressable style={styles.smallBtn} onPress={() => app.seekTo(app.currentTime - 10)} accessibilityLabel="Retroceder 10 segundos">
+          <FocusPressable style={styles.smallBtn} onPress={() => app.seekTo(progressState.currentTime - 10)} accessibilityLabel="Retroceder 10 segundos">
             <Text style={styles.smallBtnText}>−10 s</Text>
           </FocusPressable>
           <FocusPressable style={styles.smallBtn} onPress={onKaraoke} accessibilityLabel="Cantar en karaoke">
             <Ionicons name="mic" size={15} color={colors.accent} />
             <Text style={styles.smallBtnText}>Karaoke</Text>
           </FocusPressable>
-          <FocusPressable style={styles.smallBtn} onPress={() => app.seekTo(app.currentTime + 10)} accessibilityLabel="Adelantar 10 segundos">
+          <FocusPressable style={styles.smallBtn} onPress={() => app.seekTo(progressState.currentTime + 10)} accessibilityLabel="Adelantar 10 segundos">
             <Text style={styles.smallBtnText}>+10 s</Text>
           </FocusPressable>
         </View>
@@ -330,7 +332,7 @@ export const PlayerScreen = ({
           <View style={styles.previewWrap}>
             <LyricsPreview
               lines={lines}
-              currentTime={app.currentTime}
+              currentTime={progressState.currentTime}
               onExpand={() => setShowLyrics(true)}
             />
           </View>
