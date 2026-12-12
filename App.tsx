@@ -31,6 +31,7 @@ const Shell = (): React.JSX.Element => {
   const [tab, setTab] = useState<TabKey>('musica');
   const [playerOpen, setPlayerOpen] = useState(false);
   const [karaokeFull, setKaraokeFull] = useState(false);
+  const [downloadsVisited, setDownloadsVisited] = useState(false);
 
   if (karaokeFull) {
     return (
@@ -53,16 +54,24 @@ const Shell = (): React.JSX.Element => {
     );
   }
 
-  const screen =
-    tab === 'musica' ? (
+  // Descargas queda montada tras la primera visita: cambiar de
+  // pestaña no debe matar el SSE/polling de un job en curso.
+  const screen = (
+    <>
+      {downloadsVisited ? (
+        <View style={tab === 'descargas' ? styles.main : styles.hidden}>
+          <DownloadsScreen />
+        </View>
+      ) : null}
+      {tab === 'descargas' ? null : tab === 'musica' ? (
       <MusicScreen onOpenPlayer={() => setPlayerOpen(true)} />
-    ) : tab === 'descargas' ? (
-      <DownloadsScreen />
     ) : tab === 'karaoke' ? (
       <KaraokeScreen active={false} onExit={() => setTab('musica')} />
     ) : (
       <SettingsScreen />
-    );
+    )}
+    </>
+  );
 
   const tabButton = (item: (typeof TABS)[number]): React.JSX.Element => {
     const active = tab === item.key;
@@ -70,7 +79,7 @@ const Shell = (): React.JSX.Element => {
       <FocusPressable
         key={item.key}
         style={[isTV ? styles.sideBtn : styles.pillBtn, active && styles.tabActive]}
-        onPress={() => setTab(item.key)}
+        onPress={() => { setTab(item.key); if (item.key === 'descargas') setDownloadsVisited(true); }}
         accessibilityLabel={item.label}
       >
         <Ionicons
@@ -128,6 +137,7 @@ export default App;
 const styles = StyleSheet.create({
   root: { flex: 1, backgroundColor: colors.bg },
   main: { flex: 1 },
+  hidden: { display: 'none' },
   tvRow: { flex: 1, flexDirection: 'row' },
   sidebar: {
     width: 220,

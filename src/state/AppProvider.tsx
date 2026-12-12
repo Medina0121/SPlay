@@ -20,7 +20,14 @@ import type { Collection, Settings, Track } from '../types';
 import { loadSettings, saveSettings, serverBaseUrl } from '../services/settings';
 import { scanLibrary } from '../services/library';
 import { checkServer } from '../services/spoApi';
-import Constants from 'expo-constants';
+import Constants, { ExecutionEnvironment } from 'expo-constants';
+import { getCoverUri } from '../services/cover';
+import {
+  clampOffset,
+  loadLyricsOffsets,
+  saveLyricsOffsets,
+  type LyricsOffsets,
+} from '../services/lyricsOffset';
 import { loadPlayStats, savePlayStats, type PlayStats } from '../services/stats';
 import { loadFavorites, saveFavorites } from '../services/favorites';
 
@@ -49,6 +56,8 @@ type AppState = {
   favorites: string[];
   isFavorite: (trackId: string) => boolean;
   toggleFavorite: (trackId: string) => void;
+  lyricsOffset: (trackId: string) => number;
+  setLyricsOffset: (trackId: string, seconds: number) => void;
   setSleepMinutes: (minutes: number) => void;
   setSleepEndOfTrack: () => void;
   cancelSleep: () => void;
@@ -114,6 +123,7 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
   const [playerError, setPlayerError] = useState<string | null>(null);
   const [playStats, setPlayStats] = useState<PlayStats>({});
   const [favorites, setFavorites] = useState<string[]>([]);
+  const [lyricsOffsets, setLyricsOffsets] = useState<LyricsOffsets>({});
   const [sleepMode, setSleepMode] = useState<SleepMode>('off');
   const [sleepEndsAt, setSleepEndsAt] = useState<number | null>(null);
   const [sleepNow, setSleepNow] = useState(() => Date.now());
@@ -158,11 +168,12 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
 
   useEffect(() => {
     let alive = true;
-    loadPlayStats().then((loaded) => { if (alive) setPlayStats(loaded); });
-    loadFavorites().then((loaded) => { if (alive) setFavorites(loaded); });
+    loadPlayStats().then((loaded) => { if (alive) setPlayStats(loaded); }).catch(() => undefined);
+    loadFavorites().then((loaded) => { if (alive) setFavorites(loaded); }).catch(() => undefined);
+    loadLyricsOffsets().then((loaded) => { if (alive) setLyricsOffsets(loaded); }).catch(() => undefined);
     loadSettings().then((loaded) => {
       if (alive) setSettings(loaded);
-    });
+    }).catch(() => undefined);
     setAudioModeAsync({
       playsInSilentMode: true,
       shouldPlayInBackground: true,
@@ -196,15 +207,33 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
       try {
         player.replace({ uri: track.uri });
         // En Expo Go no hay servicio propio de pantalla de bloqueo:
-        // intentarlo solo genera el toast "Failed to activate lock
-        // screen controls". expoVersion solo existe en Expo Go.
-        if (!Constants.expoVersion) {
+        // intentarlo genera el error nativo "Failed to activate
+        // lock screen controls", que no se puede capturar en JS.
+        // La detección correcta en SDK 58 es executionEnvironment
+        // (StoreClient = Expo Go o dev client); expoVersion no era
+        // fiable y en el Expo Go de Arturo no lo detectó. Solo se
+        // activa en build propio (Standalone/Bare), con portada.
+        if (Constants.executionEnvironment !== ExecutionEnvironment.StoreClient) {
           try {
             player.setActiveForLockScreen(true, {
               title: track.title,
               artist: track.artist,
               albumTitle: track.collection,
             });
+            getCoverUri(track).then((artworkUrl) => {
+              if (artworkUrl) {
+                try {
+                  player.updateLockScreenMetadata({
+                    title: track.title,
+                    artist: track.artist,
+                    albumTitle: track.collection,
+                    artworkUrl,
+                  });
+                } catch {
+                  // Sin portada en bloqueo la música igual suena.
+                }
+              }
+            }).catch(() => undefined);
           } catch {
             // Sin controles de bloqueo la música igual suena.
           }
@@ -277,6 +306,21 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
     });
   }, []);
 
+  const lyricsOffset = useCallback(
+    (trackId: string): number => lyricsOffsets[trackId] ?? 0,
+    [lyricsOffsets],
+  );
+  const setLyricsOffset = useCallback((trackId: string, seconds: number): void => {
+    setLyricsOffsets((prev) => {
+      const value = clampOffset(seconds);
+      const nextOffsets = { ...prev };
+      if (value === 0) delete nextOffsets[trackId];
+      else nextOffsets[trackId] = value;
+      saveLyricsOffsets(nextOffsets).catch(() => undefined);
+      return nextOffsets;
+    });
+  }, []);
+
   const queueJump = useCallback(
     (index: number): void => {
       const track = queue[index];
@@ -314,8 +358,11 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
         setCurrentIndex(currentIndex - 1);
       } else if (index === currentIndex) {
         const nextIndex = Math.min(index, nextQueue.length - 1);
+        const wasPlaying = statusRef.current.playing;
         setCurrentIndex(nextIndex);
         startTrack(nextQueue[nextIndex]);
+        // Quitar la actual no debe arrancar música si estaba en pausa.
+        if (!wasPlaying) player.pause();
       }
     },
     [queue, currentIndex, player, startTrack],
@@ -399,6 +446,15 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
     startTrack(queue[prevIndex]);
   }, [queue, currentIndex, player, startTrack]);
 
+  // Al volver a sonar lejos del final, la pista puede terminar
+  // otra vez (repetir una / reproducir de nuevo): sin esto el
+  // guard de fin bloqueaba el segundo fin de la misma canción.
+  useEffect(() => {
+    if (status.duration > 0 && status.currentTime < status.duration - 2) {
+      finishedRef.current = null;
+    }
+  }, [status.currentTime, status.duration]);
+
   // Fin de pista -> siguiente según repetir/aleatorio.
   useEffect(() => {
     if (!status.didJustFinish || !current) return;
@@ -453,11 +509,14 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
     favorites,
     isFavorite,
     toggleFavorite,
+    lyricsOffset,
+    setLyricsOffset,
     setSleepMinutes,
     setSleepEndOfTrack,
     cancelSleep,
+    // Con aleatorio la siguiente no se sabe: no anunciar una falsa.
     nextInQueue:
-      currentIndex >= 0 && queue.length > 1
+      !shuffle && currentIndex >= 0 && queue.length > 1
         ? (queue[currentIndex + 1] ??
           (repeat === 'all' ? queue[0] : null))
         : null,
@@ -477,7 +536,7 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
     settings, updateSettings, baseUrl, serverOnline, refreshServer,
     collections, totalTracks, withLyrics, folderError, scanning, rescan,
     queue, currentIndex, current, shuffle, repeat, playerError,
-    playStats, favorites, isFavorite, toggleFavorite,
+    playStats, favorites, isFavorite, toggleFavorite, lyricsOffset, setLyricsOffset,
     setSleepMinutes, setSleepEndOfTrack, cancelSleep,
     queueJump, queueMove, queueRemove, enqueue, playNextInQueue,
     playTrack, togglePlay, nextManual, previous, seekTo,

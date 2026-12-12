@@ -16,6 +16,8 @@ export const useLyrics = (track: Track | null): LyricLine[] => {
     if (!track?.lyricsUri) return undefined;
     readLyrics(track).then((content) => {
       if (alive) setLoaded({ id: track.id, lines: content ? parseLrc(content) : [] });
+    }).catch(() => {
+      if (alive) setLoaded({ id: track.id, lines: [] });
     });
     return () => {
       alive = false;

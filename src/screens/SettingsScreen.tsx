@@ -14,6 +14,15 @@ export const SettingsScreen = (): React.JSX.Element => {
   const [host, setHost] = useState(app.settings.serverHost);
   const [port, setPort] = useState(app.settings.serverPort);
   const [message, setMessage] = useState<string | null>(null);
+  // Los ajustes cargan async: si llegan despues del primer render,
+  // los campos se sincronizan una vez (patron de ajuste en render).
+  const [syncedFrom, setSyncedFrom] = useState('');
+  const settingsKey = `${app.settings.serverHost}:${app.settings.serverPort}`;
+  if (syncedFrom !== settingsKey) {
+    setSyncedFrom(settingsKey);
+    setHost(app.settings.serverHost);
+    setPort(app.settings.serverPort);
+  }
 
   const saveServer = (): void => {
     app.updateSettings({ serverHost: host.trim() || '127.0.0.1', serverPort: port.trim() || '3000' });

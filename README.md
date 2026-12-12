@@ -51,10 +51,13 @@ pon la IP del celular en Ajustes.
 
 ## Notas honestas
 
-- El fondo del reproductor en Expo Go deriva su tono de los bytes de la
-  portada real, no es el color dominante exacto: eso pide el módulo nativo
-  react-native-image-colors en el APK (interfaz ya lista en
-  `src/services/palette.ts`, falta instalarlo al compilar).
+- El fondo del reproductor y el karaoke usan los colores reales de la
+  portada: miniatura PNG de 24x24 con expo-image-manipulator y píxeles
+  decodificados en JS (`src/services/paletteCore.ts`), atenuados para que
+  el texto blanco se lea. Se calcula una vez por canción y se cachea.
+- La sincronía de letra se puede ajustar por canción (botón Sincronía en
+  reproductor y karaoke, con calibración por toque); el ajuste vive en
+  el cliente y nunca modifica el .lrc.
 - En Expo Go, el selector de carpeta SAF y la reproducción de URIs
   `content://` dependen del dispositivo; la forma final es APK como H!Play.
 - En algunos TV boxes el selector SAF no abre: ahí la biblioteca local puede

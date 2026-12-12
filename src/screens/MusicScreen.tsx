@@ -194,10 +194,10 @@ export const MusicScreen = ({
       {
         key: 'favoritos',
         name: 'Favoritos',
-        detail: favorites.length ? `${favorites.length} con corazón` : 'Toca el corazón de una canción',
+        detail: allTracks.some((t) => favorites.includes(t.id)) ? `${allTracks.filter((t) => favorites.includes(t.id)).length} con corazón` : 'Toca el corazón de una canción',
         icon: 'heart-outline',
         coverTrack: allTracks.find((t) => favorites.includes(t.id)) ?? null,
-        count: favorites.length,
+        count: allTracks.filter((t) => favorites.includes(t.id)).length,
       },
       {
         key: 'con-letra',

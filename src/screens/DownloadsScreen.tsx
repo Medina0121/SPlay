@@ -47,10 +47,17 @@ export const DownloadsScreen = (): React.JSX.Element => {
   const cleanupRef = useRef<(() => void) | null>(null);
   const pendingLinesRef = useRef<string[]>([]);
   const linesTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const finishingRef = useRef<string | null>(null);
 
-  useEffect(() => () => cleanupRef.current?.(), []);
+  useEffect(() => () => {
+    cleanupRef.current?.();
+    if (linesTimerRef.current) clearTimeout(linesTimerRef.current);
+  }, []);
 
   const finishJob = async (detail: JobDetail): Promise<void> => {
+    // SSE done + polling pueden llegar a la vez: importar una vez.
+    if (finishingRef.current === detail.id) return;
+    finishingRef.current = detail.id;
     setJob(detail);
     setBusy(false);
     if (detail.summary && detail.summary.ok > 0) {
@@ -151,6 +158,7 @@ export const DownloadsScreen = (): React.JSX.Element => {
     if (!trimmed || busy) return;
     setError(null);
     setImported(null);
+    finishingRef.current = null;
     setLines([]);
     setJob(null);
     setBusy(true);

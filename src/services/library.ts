@@ -90,7 +90,12 @@ const scanSafFolder = async (
       lyricsByBase.set(baseOf(name).toLowerCase(), uri);
     } else if (AUDIO_EXTS.includes(ext)) {
       audios.push({ uri, name });
-    } else if (depth === 0 && ext === '') {
+    } else if (
+      depth === 0 &&
+      !['.txt', '.jpg', '.jpeg', '.png', '.json', '.log', '.pdf', '.zip'].includes(ext)
+    ) {
+      // Carpeta posible (también con punto en el nombre, p. ej.
+      // "Rock 2.0"); si no era carpeta, el catch de abajo la ignora.
       subdirs.push({ uri, name });
     }
   }

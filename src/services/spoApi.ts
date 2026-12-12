@@ -94,6 +94,10 @@ export const subscribeJobEvents = (
   let seen = 0;
   let buffer = '';
   let closed = false;
+  let failed = false;
+  const failOnce = (): void => {
+    if (!closed && !failed) { failed = true; onFailure(); }
+  };
 
   const parseChunk = (chunk: string): void => {
     buffer += chunk;
@@ -149,11 +153,11 @@ export const subscribeJobEvents = (
         seen = text.length;
       }
     }
-    if (xhr.readyState === 4 && xhr.status !== 200) onFailure();
+    // Cierre del stream (con o sin error): polling de respaldo.
+    if (xhr.readyState === 4) failOnce();
   };
-  xhr.onerror = () => {
-    if (!closed) onFailure();
-  };
+  xhr.onerror = () => failOnce();
+  xhr.ontimeout = () => failOnce();
   xhr.send();
 
   return () => {
@@ -175,11 +179,16 @@ export const importJobFiles = async (
     if (track.status !== 'ok' || !track.file) continue;
     const fileName = track.file.split('/').pop() ?? track.file;
     const dest = new File(dir, fileName);
-    await File.downloadFileAsync(
-      `${baseUrl}/api/jobs/${job.id}/files/${encodeURIComponent(fileName)}`,
-      dest,
-      { idempotent: true },
-    );
+    try {
+      await File.downloadFileAsync(
+        `${baseUrl}/api/jobs/${job.id}/files/${encodeURIComponent(fileName)}`,
+        dest,
+        { idempotent: true },
+      );
+    } catch {
+      // Una pista que no baja no debe tumbar la importación entera.
+      continue;
+    }
     imported += 1;
     if (track.lyrics) {
       const lrcName = fileName.replace(/\.[^.]+$/, '.lrc');

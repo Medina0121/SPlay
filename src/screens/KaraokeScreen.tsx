@@ -1,13 +1,16 @@
 // Karaoke sing-along: letra enorme sincronizada con la canción.
 // Sin separación de voz (Fase 3, en servidor) ni Cast (Fase 2).
 
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { FlatList, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { colors, isTV, pct, sizes } from '../theme';
 import { useApp, useProgress } from '../state/AppProvider';
 import { useLyrics } from '../state/useLyrics';
 import { Cover, FocusPressable, LyricsView } from '../components/ui';
+import { LyricsSyncControl } from '../components/LyricsSync';
+import { getCoverPalette } from '../services/palette';
+import { LinearGradient } from 'expo-linear-gradient';
 import { activeLineIndex } from '../services/lrc';
 import { shareLyricLine } from '../services/share';
 
@@ -24,6 +27,12 @@ export const KaraokeScreen = ({
   const [choosing, setChoosing] = useState(false);
   // Modo fiesta: en TV entra solo; en celular se activa con botón.
   const [party, setParty] = useState(isTV);
+  const [syncOpen, setSyncOpen] = useState(false);
+  const [palette, setPalette] = useState<readonly [string, string, string]>([
+    '#3B0A24',
+    '#160A2E',
+    colors.bg,
+  ]);
   const lines = useLyrics(app.current);
   const withLyrics = useMemo(
     () => app.collections.flatMap((c) => c.tracks).filter((t) => t.lyricsUri),
@@ -31,6 +40,18 @@ export const KaraokeScreen = ({
   );
   const progress =
     progressState.duration > 0 ? Math.min(100, (progressState.currentTime / progressState.duration) * 100) : 0;
+  const currentId = app.current?.id;
+  useEffect(() => {
+    let alive = true;
+    if (app.current) {
+      getCoverPalette(app.current).then((found) => {
+        if (alive) setPalette(found.colors);
+      }).catch(() => undefined);
+    }
+    return () => { alive = false; };
+    // Solo al cambiar de canción.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentId]);
 
   // Sin canción con letra en reproducción: elegir una para cantar.
   if (choosing || !app.current || lines.length === 0) {
@@ -80,11 +101,27 @@ export const KaraokeScreen = ({
     );
   }
 
-  const activeLine = lines[activeLineIndex(lines, progressState.currentTime)];
+  const offset = app.lyricsOffset(app.current.id);
+  const lyricsTime = progressState.currentTime + offset;
+  const activeLine = lines[activeLineIndex(lines, lyricsTime)];
   const nextTrack = app.nextInQueue;
 
   return (
     <View style={styles.stage}>
+      <LinearGradient
+        colors={[palette[1], colors.bg]}
+        start={{ x: 0, y: 0 }}
+        end={{ x: 1, y: 1 }}
+        style={StyleSheet.absoluteFill}
+        pointerEvents="none"
+      />
+      <LinearGradient
+        colors={[palette[0], 'transparent']}
+        start={{ x: 0.1, y: 0 }}
+        end={{ x: 0.9, y: 0.7 }}
+        style={[StyleSheet.absoluteFill, { opacity: 0.55 }]}
+        pointerEvents="none"
+      />
       <View style={styles.progressTrack}>
         <View style={[styles.progressFill, { width: pct(progress) }]} />
       </View>
@@ -120,11 +157,11 @@ export const KaraokeScreen = ({
           <View style={styles.partyLyrics}>
             <LyricsView
               lines={lines}
-              currentTime={progressState.currentTime}
+              currentTime={lyricsTime}
               duration={progressState.duration}
               playing={progressState.playing}
               karaoke
-              onSeekLine={app.seekTo}
+              onSeekLine={(lineTime) => app.seekTo(lineTime - offset)}
               onShareLine={(text) =>
                 app.current && shareLyricLine(text, app.current).catch(() => undefined)
               }
@@ -139,11 +176,11 @@ export const KaraokeScreen = ({
           <View style={styles.lyricsBox}>
             <LyricsView
               lines={lines}
-              currentTime={progressState.currentTime}
+              currentTime={lyricsTime}
               duration={progressState.duration}
               playing={progressState.playing}
               karaoke
-              onSeekLine={app.seekTo}
+              onSeekLine={(lineTime) => app.seekTo(lineTime - offset)}
               onShareLine={(text) =>
                 app.current && shareLyricLine(text, app.current).catch(() => undefined)
               }
@@ -151,6 +188,11 @@ export const KaraokeScreen = ({
           </View>
         </>
       )}
+      {syncOpen ? (
+        <View style={styles.syncWrap}>
+          <LyricsSyncControl lines={lines} />
+        </View>
+      ) : null}
       <View style={styles.controls}>
         <FocusPressable
           style={styles.playBtn}
@@ -179,6 +221,16 @@ export const KaraokeScreen = ({
             <Text style={styles.exitText}>Compartir</Text>
           </FocusPressable>
         ) : null}
+        <FocusPressable
+          style={styles.exitBtn}
+          onPress={() => setSyncOpen((v) => !v)}
+          accessibilityLabel="Ajustar sincronía de la letra"
+        >
+          <Ionicons name="timer-outline" size={19} color={offset !== 0 ? colors.cyan : colors.text} />
+          <Text style={styles.exitText}>
+            {offset !== 0 ? `${offset > 0 ? '+' : '−'}${Math.abs(offset).toFixed(1)} s` : 'Sincronía'}
+          </Text>
+        </FocusPressable>
         <FocusPressable style={styles.exitBtn} onPress={active ? onExit : () => setChoosing(true)}>
           <Ionicons name="close" size={20} color={colors.text} />
           <Text style={styles.exitText}>{active ? 'Salir' : 'Elegir otra'}</Text>
@@ -217,6 +269,7 @@ const styles = StyleSheet.create({
     marginTop: 12,
   },
   lyricsBox: { flex: 1 },
+  syncWrap: { paddingTop: 10 },
   controls: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 14, paddingVertical: 18, flexWrap: 'wrap' },
   partyRow: { flex: 1, flexDirection: 'row', gap: 28, paddingTop: 18 },
   partyColumn: { flex: 1, paddingTop: 14 },

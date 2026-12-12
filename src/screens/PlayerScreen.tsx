@@ -22,6 +22,7 @@ import { activeLineIndex, formatTime } from '../services/lrc';
 import { getCoverPalette } from '../services/palette';
 import { shareLyricLine } from '../services/share';
 import { QueuePanel } from '../components/QueuePanel';
+import { LyricsSyncControl } from '../components/LyricsSync';
 import { SleepTimerControl } from '../components/SleepTimer';
 import { Cover, FocusPressable, LyricsPreview, LyricsView } from '../components/ui';
 
@@ -122,6 +123,7 @@ export const PlayerScreen = ({
   const [lyricsFor, setLyricsFor] = useState<string | null>(null);
   const [queueOpen, setQueueOpen] = useState(false);
   const [sleepOpen, setSleepOpen] = useState(false);
+  const [syncOpen, setSyncOpen] = useState(false);
   const [barWidth, setBarWidth] = useState(0);
   const [palette, setPalette] = useState<readonly [string, string, string]>([
     '#3B0A24',
@@ -157,7 +159,11 @@ export const PlayerScreen = ({
   }
 
   const progress = progressState.duration > 0 ? Math.min(100, (progressState.currentTime / progressState.duration) * 100) : 0;
-  const activeLine = lines[activeLineIndex(lines, progressState.currentTime)];
+  // Tiempo efectivo de letra: ajuste por canción guardado en el
+  // cliente (ver lyricsOffset.ts para el signo).
+  const offset = app.lyricsOffset(current.id);
+  const lyricsTime = progressState.currentTime + offset;
+  const activeLine = lines[activeLineIndex(lines, lyricsTime)];
   const shareActiveLine = (): void => {
     if (activeLine) shareLyricLine(activeLine.text, current).catch(() => undefined);
   };
@@ -206,10 +212,10 @@ export const PlayerScreen = ({
             </View>
             <LyricsView
               lines={lines}
-              currentTime={progressState.currentTime}
+              currentTime={lyricsTime}
               duration={progressState.duration}
               playing={progressState.playing}
-              onSeekLine={app.seekTo}
+              onSeekLine={(lineTime) => app.seekTo(lineTime - offset)}
               onShareLine={(text) => shareLyricLine(text, current).catch(() => undefined)}
             />
           </View>
@@ -325,14 +331,29 @@ export const PlayerScreen = ({
           <FocusPressable style={styles.smallBtn} onPress={() => app.seekTo(progressState.currentTime + 10)} accessibilityLabel="Adelantar 10 segundos">
             <Text style={styles.smallBtnText}>+10 s</Text>
           </FocusPressable>
+          <FocusPressable
+            style={styles.smallBtn}
+            onPress={() => setSyncOpen((v) => !v)}
+            accessibilityLabel="Ajustar sincronía de la letra"
+          >
+            <Ionicons name="timer-outline" size={15} color={offset !== 0 ? colors.cyan : colors.muted} />
+            <Text style={styles.smallBtnText}>
+              {offset !== 0 ? `Letra ${offset > 0 ? '+' : '−'}${Math.abs(offset).toFixed(1)} s` : 'Sincronía'}
+            </Text>
+          </FocusPressable>
         </View>
+        {syncOpen ? (
+          <View style={styles.sleepWrap}>
+            <LyricsSyncControl lines={lines} />
+          </View>
+        ) : null}
 
         <QueuePanel visible={queueOpen} onClose={() => setQueueOpen(false)} />
         {!showLyrics ? (
           <View style={styles.previewWrap}>
             <LyricsPreview
               lines={lines}
-              currentTime={progressState.currentTime}
+              currentTime={lyricsTime}
               onExpand={() => setShowLyrics(true)}
             />
           </View>

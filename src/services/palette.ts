@@ -1,67 +1,88 @@
-// Paleta de la portada para fondos: interfaz lista para color
-// dominante REAL en el APK, con fallback honesto en Expo Go.
-//
-// Candidata verificada: react-native-image-colors 2.7.0, módulo
-// Expo (SDK 47+) que en Android usa AndroidX Palette y devuelve
-// dominant/vibrant/muted; requiere prebuild, o sea APK propio,
-// no corre en Expo Go. Todavía NO es dependencia del proyecto:
-// cuando se compile el APK se instala con `npx expo install
-// react-native-image-colors` y se registra su proveedor aquí con
-// registerNativePaletteProvider, sin tocar las pantallas.
-//
-// Mientras tanto (Expo Go) se usa el degradado determinista
-// derivado de los bytes de la portada real (coverPalette): estable
-// por canción, pero no es el color dominante exacto.
+// Paleta REAL de la portada para fondos, también en Expo Go:
+// expo-image-manipulator reduce la portada ya extraída a una
+// miniatura PNG de 24x24 (trabajo nativo, fuera del hilo JS) y
+// paletteCore decodifica esos píxeles en JS para sacar dominante
+// y acento, atenuados para fondo oscuro con texto legible.
+// Se calcula una vez por canción y se cachea en AsyncStorage.
+// Si algo falla, fallback al degradado por bytes de cover.ts.
 
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import { manipulateAsync, SaveFormat } from 'expo-image-manipulator';
 import type { Track } from '../types';
-import { coverPalette, getCoverUri } from './cover';
+import { base64ToBytes, coverPalette, getCoverUri } from './cover';
+import { decodePngPixels, paletteFromPixels } from './paletteCore';
 
 export type CoverPalette = {
   colors: readonly [string, string, string];
-  // De dónde salió: módulo nativo (APK) o fallback por bytes.
-  source: 'nativo' | 'bytes';
+  source: 'real' | 'bytes';
   dominant: string | null;
 };
 
-// El proveedor nativo recibe la URI local de la portada ya
-// extraída y devuelve el color dominante en hex, o null.
-export type NativePaletteProvider = (coverUri: string) => Promise<string | null>;
+const CACHE_KEY = 'splay-cover-palettes-v1';
+const memory = new Map<string, CoverPalette>();
+let diskCache: Record<string, CoverPalette> | null = null;
 
-let nativeProvider: NativePaletteProvider | null = null;
-
-export const registerNativePaletteProvider = (
-  provider: NativePaletteProvider | null,
-): void => {
-  nativeProvider = provider;
+const loadDiskCache = async (): Promise<Record<string, CoverPalette>> => {
+  if (diskCache) return diskCache;
+  try {
+    const raw = await AsyncStorage.getItem(CACHE_KEY);
+    const parsed = raw ? (JSON.parse(raw) as Record<string, CoverPalette>) : {};
+    diskCache = parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    diskCache = {};
+  }
+  return diskCache;
 };
 
-const hexToRgb = (hex: string): [number, number, number] | null => {
-  const match = /^#?([0-9a-f]{6})$/i.exec(hex.trim());
-  if (!match) return null;
-  const n = parseInt(match[1], 16);
-  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
-};
-
-const darken = (hex: string, factor: number): string => {
-  const rgb = hexToRgb(hex);
-  if (!rgb) return hex;
-  const [r, g, b] = rgb.map((v) => Math.max(0, Math.min(255, Math.round(v * factor))));
-  return `#${[r, g, b].map((v) => v.toString(16).padStart(2, '0')).join('')}`;
+const saveDiskCache = (): void => {
+  if (!diskCache) return;
+  // Acotado: si crece demasiado se queda con las últimas 400.
+  const entries = Object.entries(diskCache).slice(-400);
+  diskCache = Object.fromEntries(entries);
+  AsyncStorage.setItem(CACHE_KEY, JSON.stringify(diskCache)).catch(() => undefined);
 };
 
 export const getCoverPalette = async (track: Track): Promise<CoverPalette> => {
-  if (nativeProvider) {
-    const uri = await getCoverUri(track).catch(() => null);
+  const hit = memory.get(track.id);
+  if (hit) return hit;
+  const disk = await loadDiskCache();
+  const cached = disk[track.id];
+  if (cached?.colors?.length === 3) {
+    memory.set(track.id, cached);
+    return cached;
+  }
+  try {
+    const uri = await getCoverUri(track);
     if (uri) {
-      const dominant = await nativeProvider(uri).catch(() => null);
-      if (dominant && hexToRgb(dominant)) {
-        return {
-          colors: [darken(dominant, 0.55), darken(dominant, 0.3), '#0A0A12'],
-          source: 'nativo',
-          dominant,
-        };
+      const thumb = await manipulateAsync(
+        uri,
+        [{ resize: { width: 24, height: 24 } }],
+        { format: SaveFormat.PNG, base64: true },
+      );
+      if (thumb.base64) {
+        const decoded = decodePngPixels(base64ToBytes(thumb.base64));
+        const real = decoded ? paletteFromPixels(decoded.pixels) : null;
+        if (real) {
+          const palette: CoverPalette = {
+            colors: real.colors,
+            source: 'real',
+            dominant: real.dominant,
+          };
+          memory.set(track.id, palette);
+          disk[track.id] = palette;
+          saveDiskCache();
+          return palette;
+        }
       }
     }
+  } catch {
+    // Sin miniatura/píxeles: fallback honesto por bytes.
   }
-  return { colors: await coverPalette(track), source: 'bytes', dominant: null };
+  const fallback: CoverPalette = {
+    colors: await coverPalette(track),
+    source: 'bytes',
+    dominant: null,
+  };
+  memory.set(track.id, fallback);
+  return fallback;
 };
