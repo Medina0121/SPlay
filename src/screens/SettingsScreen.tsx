@@ -11,6 +11,7 @@ import { pickMusicDirectory } from '../services/library';
 import { FocusPressable } from '../components/ui';
 import { SleepTimerControl } from '../components/SleepTimer';
 import { CastButton } from '../components/CastSheet';
+import { requestUpdateCheck } from '../services/updates';
 
 export const SettingsScreen = (): React.JSX.Element => {
   const app = useApp();
@@ -112,7 +113,13 @@ export const SettingsScreen = (): React.JSX.Element => {
       <Text style={styles.help}>
         S!Play reproduce la biblioteca local con letra sincronizada y karaoke.
         Las descargas y la transmisión a TV usan la red local de casa.
+        Versión 1.0.0.
       </Text>
+      <View style={styles.row}>
+        <FocusPressable style={styles.primaryBtn} onPress={requestUpdateCheck}>
+          <Text style={styles.primaryLabel}>Buscar actualización</Text>
+        </FocusPressable>
+      </View>
 
     </ScrollView>
   );
@@ -138,6 +145,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 14,
     paddingVertical: isTV ? 14 : 11,
   },
+  primaryLabel: { color: colors.text, fontSize: sizes.bodyFont, fontWeight: '800' },
   primaryBtn: {
     backgroundColor: colors.accent,
     borderRadius: 999,

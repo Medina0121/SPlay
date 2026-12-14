@@ -14,8 +14,10 @@
         "android.permission.INTERNET",
         "android.permission.ACCESS_NETWORK_STATE",
         "android.permission.ACCESS_WIFI_STATE",
-        "android.permission.CHANGE_WIFI_MULTICAST_STATE"
-      ]
+        "android.permission.CHANGE_WIFI_MULTICAST_STATE",
+        "android.permission.REQUEST_INSTALL_PACKAGES"
+      ],
+      "versionCode": 1
     },
     "icon": "./assets/images/icon.png",
     "name": "S!Play",
@@ -63,12 +65,17 @@
           "color": "#FF2E88"
         }
       ],
-      "react-native-google-cast"
+      [
+        "react-native-google-cast",
+        {
+          "androidPlayServicesCastFrameworkVersion": "22.3.1"
+        }
+      ]
     ],
     "scheme": "splay",
     "slug": "splay",
     "userInterfaceStyle": "dark",
-    "version": "0.1.0",
+    "version": "1.0.0",
     "ios": {
       "infoPlist": {
         "UIBackgroundModes": [

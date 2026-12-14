@@ -23,6 +23,7 @@ import { KaraokeScreen } from './src/screens/KaraokeScreen';
 import { SettingsScreen } from './src/screens/SettingsScreen';
 import { PlayerScreen } from './src/screens/PlayerScreen';
 import { MiniPlayer } from './src/components/MiniPlayer';
+import { UpdateChecker } from './src/components/UpdateChecker';
 import { accentFill, FocusPressable } from './src/components/ui';
 
 type IconName = React.ComponentProps<typeof Ionicons>['name'];
@@ -228,6 +229,7 @@ const Shell = (): React.JSX.Element => {
           <PlayerScreen onClose={closePlayer} onKaraoke={openKaraokeFull} />
         </View>
       ) : null}
+      <UpdateChecker />
     </SafeAreaView>
   );
 };
