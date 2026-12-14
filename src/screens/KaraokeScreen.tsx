@@ -46,13 +46,11 @@ const StageLyrics = memo(({
   onSeekLine: (seconds: number) => void;
   onShareLine: (text: string) => void;
 }): React.JSX.Element => {
-  const { currentTime, duration, playing } = useProgress();
+  const { currentTime } = useProgress();
   return (
     <LyricsView
       lines={lines}
       currentTime={currentTime + offset}
-      duration={duration}
-      playing={playing}
       karaoke
       onSeekLine={onSeekLine}
       onShareLine={onShareLine}

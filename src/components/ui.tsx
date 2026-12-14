@@ -1,5 +1,5 @@
 // Piezas visuales compartidas: portada real embebida, botón con
-// foco visible para TV, letra sincronizada y karaoke con barrido.
+// foco visible para TV, letra sincronizada y karaoke.
 
 import React, { memo, useCallback, useEffect, useRef, useState } from 'react';
 import {
@@ -199,92 +199,42 @@ export const PlayerErrorBanner = memo(({
 ));
 PlayerErrorBanner.displayName = 'PlayerErrorBanner';
 
-// Línea de karaoke con barrido: el color magenta avanza de izquierda
-// a derecha según el tiempo hasta la siguiente línea. El recorte se
-// mueve solo con transform (translateX del clip y contra-translate
-// del texto para que los glifos no se desplacen), así corre en el
-// hilo nativo; antes animaba width en JS y con sombra de texto,
-// justo lo que tironea en la Mirati de 1 GB.
+// Línea de karaoke: la activa se ilumina completa en cuanto
+// llega su momento, sin barrido progresivo. Solo un leve pop de
+// escala con driver nativo al activarse; en TV no cuesta frames
+// continuos ni repinta texto cada frame.
 const KaraokeLine = memo(({
   text,
   isActive,
   isNext,
-  lineStart,
-  lineEnd,
-  currentTime,
-  playing,
 }: {
   text: string;
   isActive: boolean;
   isNext: boolean;
-  lineStart: number;
-  lineEnd: number;
-  currentTime: number;
-  playing: boolean;
 }): React.JSX.Element => {
-  const [sweep] = useState(() => new Animated.Value(0));
   const [pop] = useState(() => new Animated.Value(0));
-  const [textWidth, setTextWidth] = useState(0);
 
   useEffect(() => {
-    if (!isActive) {
-      sweep.stopAnimation();
-      Animated.timing(pop, {
-        toValue: 0,
-        duration: 260,
-        easing: Easing.out(Easing.quad),
-        useNativeDriver: true,
-      }).start();
-      return;
-    }
     Animated.timing(pop, {
-      toValue: 1,
-      duration: 320,
-      easing: Easing.out(Easing.back(1.4)),
+      toValue: isActive ? 1 : 0,
+      duration: isActive ? 220 : 180,
+      easing: Easing.out(Easing.quad),
       useNativeDriver: true,
     }).start();
-    const span = Math.max(0.6, lineEnd - lineStart);
-    const elapsed = Math.min(span, Math.max(0, currentTime - lineStart));
-    sweep.setValue(elapsed / span);
-    if (playing) {
-      Animated.timing(sweep, {
-        toValue: 1,
-        duration: Math.max(120, (span - elapsed) * 1000),
-        easing: Easing.linear,
-        useNativeDriver: true,
-      }).start();
-    }
-    // Solo al activarse o al pausar/reanudar: el barrido corre solo.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isActive, playing]);
+  }, [isActive, pop]);
 
-  const scale = pop.interpolate({ inputRange: [0, 1], outputRange: [0.96, 1.04] });
-  const width = Math.max(1, textWidth);
-  const clipShift = sweep.interpolate({ inputRange: [0, 1], outputRange: [-width, 0] });
-  const textShift = sweep.interpolate({ inputRange: [0, 1], outputRange: [width, 0] });
-
+  const scale = pop.interpolate({ inputRange: [0, 1], outputRange: [0.97, 1.03] });
   return (
     <Animated.View style={{ transform: [{ scale }], opacity: isActive ? 1 : 0.82 }}>
-      <View style={styles.karaokeWrap}>
-        <Text
-          style={[styles.karaokeLine, isNext && styles.lyricNext]}
-          onLayout={(e) => setTextWidth(e.nativeEvent.layout.width)}
-        >
-          {text}
-        </Text>
-        {isActive && textWidth > 0 ? (
-          <Animated.View
-            style={[
-              styles.karaokeSweepClip,
-              { width, transform: [{ translateX: clipShift }] },
-            ]}
-          >
-            <Animated.View style={{ width, transform: [{ translateX: textShift }] }}>
-              <Text style={[styles.karaokeLine, styles.karaokeActive]}>{text}</Text>
-            </Animated.View>
-          </Animated.View>
-        ) : null}
-      </View>
+      <Text
+        style={[
+          styles.karaokeLine,
+          isNext && styles.lyricNext,
+          isActive && styles.karaokeActive,
+        ]}
+      >
+        {text}
+      </Text>
     </Animated.View>
   );
 });
@@ -292,15 +242,9 @@ KaraokeLine.displayName = 'KaraokeLine';
 
 type LyricRowProps = {
   line: LyricLine;
-  nextTime: number | null;
   isActive: boolean;
   isNext: boolean;
   karaoke: boolean;
-  // Solo la linea activa recibe el tiempo en vivo; las demas no se
-  // re-renderizan con el tick del reproductor.
-  activeTime: number | null;
-  duration: number;
-  playing: boolean;
   onSeekLine?: (seconds: number) => void;
   onShareLine?: (text: string) => void;
   onLayoutY: (time: number, y: number) => void;
@@ -308,13 +252,9 @@ type LyricRowProps = {
 
 const LyricRow = memo(({
   line,
-  nextTime,
   isActive,
   isNext,
   karaoke,
-  activeTime,
-  duration,
-  playing,
   onSeekLine,
   onShareLine,
   onLayoutY,
@@ -334,15 +274,7 @@ const LyricRow = memo(({
     accessibilityLabel={`Ir a: ${line.text}. Mantén presionado para compartir esta línea`}
   >
     {karaoke ? (
-      <KaraokeLine
-        text={line.text}
-        isActive={isActive}
-        isNext={isNext}
-        lineStart={line.time}
-        lineEnd={nextTime ?? (duration > 0 ? duration : line.time + 4)}
-        currentTime={activeTime ?? line.time}
-        playing={playing}
-      />
+      <KaraokeLine text={line.text} isActive={isActive} isNext={isNext} />
     ) : (
       <View style={styles.lyricLineWrap}>
         <Text
@@ -382,16 +314,12 @@ LyricRow.displayName = 'LyricRow';
 export const LyricsView = ({
   lines,
   currentTime,
-  duration = 0,
-  playing = true,
   karaoke = false,
   onSeekLine,
   onShareLine,
 }: {
   lines: LyricLine[];
   currentTime: number;
-  duration?: number;
-  playing?: boolean;
   karaoke?: boolean;
   onSeekLine?: (seconds: number) => void;
   onShareLine?: (text: string) => void;
@@ -437,13 +365,9 @@ export const LyricsView = ({
         <LyricRow
           key={`${line.time}-${index}`}
           line={line}
-          nextTime={lines[index + 1]?.time ?? null}
           isActive={index === active}
           isNext={index === active + 1}
           karaoke={karaoke}
-          activeTime={index === active ? currentTime : null}
-          duration={duration}
-          playing={playing}
           onSeekLine={onSeekLine}
           onShareLine={onShareLine}
           onLayoutY={onLayoutY}
@@ -563,13 +487,6 @@ const styles = StyleSheet.create({
     fontSize: isTV ? 24 : 18,
     fontWeight: '600',
     textAlign: 'center',
-  },
-  karaokeWrap: { alignSelf: 'center', position: 'relative' },
-  karaokeSweepClip: {
-    position: 'absolute',
-    left: 0,
-    top: 0,
-    overflow: 'hidden',
   },
   karaokeLine: {
     color: colors.muted,

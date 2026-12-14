@@ -1,10 +1,14 @@
-// Ajustes: biblioteca, reproducción, letra/karaoke y acerca de.
-// La configuración del servidor de descargas queda en «Avanzado»,
-// plegada: solo hace falta en TV u otro equipo de la red local.
+// Ajustes: biblioteca, reproducción, TV, letra/karaoke y acerca
+// de. La conexión con TV tiene sección propia y visible: en el
+// celular muestra la IP para capturarla en la TV; en la TV se
+// captura la IP del celular. Sin descubrimiento automático: la
+// red local no ofrece una ruta sin permisos invasivos.
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
+import * as Clipboard from 'expo-clipboard';
+import * as Network from 'expo-network';
 import { colors, isTV, sizes } from '../theme';
 import { useApp } from '../state/AppProvider';
 import { pickMusicDirectory } from '../services/library';
@@ -17,7 +21,8 @@ export const SettingsScreen = (): React.JSX.Element => {
   const [port, setPort] = useState(app.settings.serverPort);
   const [libraryMessage, setLibraryMessage] = useState<string | null>(null);
   const [serverMessage, setServerMessage] = useState<string | null>(null);
-  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [deviceIp, setDeviceIp] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
   // Los ajustes cargan async: si llegan despues del primer render,
   // los campos se sincronizan una vez (patron de ajuste en render).
   const [syncedFrom, setSyncedFrom] = useState('');
@@ -36,6 +41,26 @@ export const SettingsScreen = (): React.JSX.Element => {
     }, 150);
   };
 
+  useEffect(() => {
+    let alive = true;
+    Network.getIpAddressAsync()
+      .then((ip) => {
+        if (alive) setDeviceIp(ip && ip !== '0.0.0.0' ? ip : null);
+      })
+      .catch(() => {
+        if (alive) setDeviceIp(null);
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  const copyIp = async (): Promise<void> => {
+    if (!deviceIp) return;
+    await Clipboard.setStringAsync(deviceIp).catch(() => undefined);
+    setCopied(true);
+  };
+
   const chooseFolder = async (): Promise<void> => {
     const uri = await pickMusicDirectory().catch(() => null);
     if (uri) {
@@ -44,18 +69,11 @@ export const SettingsScreen = (): React.JSX.Element => {
     } else {
       setLibraryMessage(
         isTV
-          ? 'El selector de carpeta no está disponible en esta TV. En TV, Descargas puede usar el servidor de la red local (Avanzado).'
+          ? 'El selector de carpeta no está disponible en esta TV. La conexión con el celular se configura en la sección TV.'
           : 'Sin cambios: no se seleccionó carpeta.',
       );
     }
   };
-
-  const serverStatus =
-    app.serverOnline === null
-      ? 'comprobando…'
-      : app.serverOnline
-        ? 'conectado'
-        : 'sin conexión';
 
   return (
     <ScrollView style={styles.root} contentContainerStyle={styles.content}>
@@ -110,6 +128,108 @@ export const SettingsScreen = (): React.JSX.Element => {
       </View>
 
       <Text style={styles.section} accessibilityRole="header">
+        TV
+      </Text>
+      <View style={styles.tvCard}>
+        <View style={styles.statusRow}>
+          <Ionicons name="tv-outline" size={22} color={colors.cyan} />
+          <Text style={styles.tvTitle}>
+            {isTV ? 'Conexión con el celular' : 'Ver en la TV'}
+          </Text>
+          <View
+            style={[
+              styles.dot,
+              {
+                backgroundColor:
+                  app.serverOnline === null
+                    ? colors.warn
+                    : app.serverOnline
+                      ? colors.ok
+                      : colors.danger,
+              },
+            ]}
+          />
+          <Text style={styles.statusText}>
+            {app.serverOnline === null
+              ? 'Comprobando…'
+              : app.serverOnline
+                ? 'Conectado'
+                : 'Sin conexión'}
+          </Text>
+        </View>
+        <Text style={styles.help}>
+          {isTV
+            ? 'La TV usa las descargas del celular por la red WiFi. Se captura la IP que muestra S!Play en el celular, en Ajustes › TV, y se prueba la conexión. El modo fiesta de Karaoke se activa solo en TV.'
+            : 'La TV corre S!Play y se conecta a este celular por la misma red WiFi. En la TV se abre Ajustes › TV y se captura esta IP. El servidor se inicia en Termux con pnpm start:web.'}
+        </Text>
+        {!isTV ? (
+          <View style={styles.row}>
+            <View style={styles.ipBox}>
+              <Text style={styles.fieldLabel}>IP de este celular</Text>
+              <Text style={styles.ipText} selectable>
+                {deviceIp ?? 'Sin red WiFi detectada'}
+              </Text>
+            </View>
+            <FocusPressable
+              style={styles.secondaryBtn}
+              onPress={copyIp}
+              accessibilityRole="button"
+              accessibilityLabel="Copiar la IP del celular"
+              accessibilityState={{ disabled: !deviceIp }}
+            >
+              <Ionicons name="copy-outline" size={18} color={colors.cyan} />
+              <Text style={styles.secondaryBtnText}>{copied ? 'Copiada' : 'Copiar IP'}</Text>
+            </FocusPressable>
+          </View>
+        ) : null}
+        <View style={styles.row}>
+          <View style={styles.hostField}>
+            <Text style={styles.fieldLabel}>
+              {isTV ? 'IP del celular' : 'Dirección del servidor'}
+            </Text>
+            <TextInput
+              value={host}
+              onChangeText={setHost}
+              placeholder={isTV ? '192.168.1.50' : '127.0.0.1'}
+              placeholderTextColor={colors.muted}
+              style={styles.input}
+              autoCapitalize="none"
+              autoCorrect={false}
+              keyboardType="numbers-and-punctuation"
+              accessibilityLabel={isTV ? 'IP del celular' : 'Dirección del servidor'}
+            />
+          </View>
+          <View style={styles.portField}>
+            <Text style={styles.fieldLabel}>Puerto</Text>
+            <TextInput
+              value={port}
+              onChangeText={setPort}
+              placeholder="3000"
+              placeholderTextColor={colors.muted}
+              style={styles.input}
+              keyboardType="number-pad"
+              accessibilityLabel="Puerto del servidor"
+            />
+          </View>
+        </View>
+        <View style={styles.row}>
+          <FocusPressable
+            style={styles.primaryBtn}
+            onPress={saveServer}
+            accessibilityRole="button"
+            accessibilityLabel="Guardar y probar la conexión"
+          >
+            <Text style={styles.primaryBtnText}>Guardar y probar conexión</Text>
+          </FocusPressable>
+          <Text style={styles.statusText}>{app.baseUrl}</Text>
+        </View>
+        {serverMessage ? <Text style={styles.message}>{serverMessage}</Text> : null}
+        <Text style={styles.help}>
+          Sin contraseña: la conexión debe quedarse en la red local de casa.
+        </Text>
+      </View>
+
+      <Text style={styles.section} accessibilityRole="header">
         Letra y karaoke
       </Text>
       <Text style={styles.help}>
@@ -126,97 +246,6 @@ export const SettingsScreen = (): React.JSX.Element => {
         Las descargas usan spo-server en la red local.
       </Text>
 
-      <View style={styles.divider} />
-      <FocusPressable
-        style={styles.advancedHead}
-        onPress={() => setAdvancedOpen((open) => !open)}
-        accessibilityRole="button"
-        accessibilityLabel="Avanzado"
-        accessibilityHint="Mostrar la configuración del servidor de descargas"
-        accessibilityState={{ expanded: advancedOpen }}
-      >
-        <View style={styles.advancedMeta}>
-          <Text style={styles.advancedTitle}>Avanzado</Text>
-          <Text style={styles.advancedStatus}>Servidor de descargas: {serverStatus}</Text>
-        </View>
-        <Ionicons
-          name={advancedOpen ? 'chevron-up' : 'chevron-down'}
-          size={20}
-          color={colors.muted}
-        />
-      </FocusPressable>
-
-      {advancedOpen ? (
-        <View>
-          <Text style={styles.help}>
-            Servidor de descargas (spo-server), necesario en TV u otro equipo.
-            En el mismo equipo: 127.0.0.1. Desde otro equipo: la IP del equipo
-            con Termux en la red local. Inicio en Termux: pnpm start:web. Sin
-            contraseña: el acceso debe limitarse a la red local.
-          </Text>
-          <View style={styles.row}>
-            <View style={styles.hostField}>
-              <Text style={styles.fieldLabel}>Dirección IP</Text>
-              <TextInput
-                value={host}
-                onChangeText={setHost}
-                placeholder="127.0.0.1"
-                placeholderTextColor={colors.muted}
-                style={styles.input}
-                autoCapitalize="none"
-                autoCorrect={false}
-                keyboardType="numbers-and-punctuation"
-                accessibilityLabel="Dirección IP del servidor"
-              />
-            </View>
-            <View style={styles.portField}>
-              <Text style={styles.fieldLabel}>Puerto</Text>
-              <TextInput
-                value={port}
-                onChangeText={setPort}
-                placeholder="3000"
-                placeholderTextColor={colors.muted}
-                style={styles.input}
-                keyboardType="number-pad"
-                accessibilityLabel="Puerto del servidor"
-              />
-            </View>
-          </View>
-          <View style={styles.row}>
-            <FocusPressable
-              style={styles.primaryBtn}
-              onPress={saveServer}
-              accessibilityRole="button"
-              accessibilityLabel="Guardar la dirección y probar la conexión"
-            >
-              <Text style={styles.primaryBtnText}>Guardar y probar</Text>
-            </FocusPressable>
-            <View style={styles.statusRow}>
-              <View
-                style={[
-                  styles.dot,
-                  {
-                    backgroundColor:
-                      app.serverOnline === null
-                        ? colors.warn
-                        : app.serverOnline
-                          ? colors.ok
-                          : colors.danger,
-                  },
-                ]}
-              />
-              <Text style={styles.statusText}>
-                {app.serverOnline === null
-                  ? 'Comprobando…'
-                  : app.serverOnline
-                    ? `Conectado a ${app.baseUrl}`
-                    : 'Sin conexión'}
-              </Text>
-            </View>
-          </View>
-          {serverMessage ? <Text style={styles.message}>{serverMessage}</Text> : null}
-        </View>
-      ) : null}
     </ScrollView>
   );
 };
@@ -266,26 +295,22 @@ const styles = StyleSheet.create({
     borderColor: 'transparent',
   },
   secondaryBtnText: { color: colors.text, fontWeight: '800', fontSize: sizes.bodyFont },
-  divider: { height: 1, backgroundColor: colors.border, marginTop: 30 },
-  advancedHead: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-    minHeight: sizes.touchMin,
-    marginTop: 8,
-    paddingHorizontal: 4,
-    paddingVertical: 6,
-    borderRadius: sizes.cardRadius,
-    borderWidth: 2,
-    borderColor: 'transparent',
-  },
-  advancedMeta: { flex: 1, gap: 2 },
-  advancedTitle: { color: colors.muted, fontSize: sizes.bodyFont, fontWeight: '800' },
-  advancedStatus: { color: colors.muted, fontSize: sizes.smallFont },
   statusRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   dot: { width: 10, height: 10, borderRadius: 5 },
   statusText: { color: colors.muted, fontSize: sizes.bodyFont },
   error: { color: colors.danger, marginTop: 8, fontSize: sizes.bodyFont },
   message: { color: colors.cyan, marginTop: 16, fontSize: sizes.bodyFont },
   sleepWrap: { marginTop: 12 },
+  tvCard: {
+    backgroundColor: colors.surface,
+    borderColor: colors.border,
+    borderWidth: 1,
+    borderRadius: sizes.cardRadius,
+    padding: 16,
+    gap: 10,
+    marginTop: 4,
+  },
+  tvTitle: { color: colors.text, fontSize: sizes.bodyFont, fontWeight: '900', flex: 1 },
+  ipBox: { flex: 1, minWidth: 160, gap: 4 },
+  ipText: { color: colors.text, fontSize: 20, fontWeight: '900', fontVariant: ['tabular-nums'] },
 });

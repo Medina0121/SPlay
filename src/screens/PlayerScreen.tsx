@@ -10,7 +10,6 @@ import {
   Animated,
   AppState,
   Easing,
-  Pressable,
   ScrollView,
   StyleSheet,
   Text,
@@ -18,16 +17,17 @@ import {
 } from 'react-native';
 import { LinearGradient } from 'expo-linear-gradient';
 import { Ionicons } from '@expo/vector-icons';
-import { colors, isTV, pct, sizes } from '../theme';
+import { colors, isTV, sizes } from '../theme';
 import type { LyricLine, Track } from '../types';
 import { useApp, useBackHandler, useProgress } from '../state/AppProvider';
 import { useLyrics } from '../state/useLyrics';
-import { activeLineIndex, formatTime } from '../services/lrc';
+import { activeLineIndex } from '../services/lrc';
 import { getCoverPalette } from '../services/palette';
 import { shareLyricLine } from '../services/share';
 import { QueuePanel } from '../components/QueuePanel';
 import { LyricsSyncControl } from '../components/LyricsSync';
 import { SleepTimerControl } from '../components/SleepTimer';
+import { SeekBar } from '../components/SeekBar';
 import {
   accentFill,
   Cover,
@@ -137,61 +137,6 @@ const LivingBackground = memo(({
 });
 LivingBackground.displayName = 'LivingBackground';
 
-// Barra de progreso + tiempos: único dueño del tick en esta zona.
-const ProgressSection = memo(({
-  onSeek,
-}: {
-  onSeek: (seconds: number) => void;
-}): React.JSX.Element => {
-  const { currentTime, duration } = useProgress();
-  const [barWidth, setBarWidth] = useState(0);
-  const progress = duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0;
-  const seekBy = useCallback(
-    (delta: number): void => {
-      onSeek(Math.min(Math.max(0, currentTime + delta), duration || currentTime + delta));
-    },
-    [currentTime, duration, onSeek],
-  );
-  return (
-    <>
-      <Pressable
-        style={styles.progressTouch}
-        onLayout={(e) => setBarWidth(e.nativeEvent.layout.width)}
-        onPress={(e) => {
-          if (barWidth > 0 && duration > 0) {
-            onSeek((e.nativeEvent.locationX / barWidth) * duration);
-          }
-        }}
-        accessibilityRole="adjustable"
-        accessibilityLabel="Barra de progreso"
-        accessibilityValue={{
-          min: 0,
-          max: Math.round(duration),
-          now: Math.round(currentTime),
-          text: `${formatTime(currentTime)} de ${formatTime(duration)}`,
-        }}
-        accessibilityActions={[
-          { name: 'increment', label: 'Adelantar 10 segundos' },
-          { name: 'decrement', label: 'Retroceder 10 segundos' },
-        ]}
-        onAccessibilityAction={(e) => {
-          if (e.nativeEvent.actionName === 'increment') seekBy(10);
-          else if (e.nativeEvent.actionName === 'decrement') seekBy(-10);
-        }}
-      >
-        <View style={styles.progressTrack}>
-          <View style={[styles.progressFill, { width: pct(progress) }]} />
-        </View>
-      </Pressable>
-      <View style={styles.times}>
-        <Text style={styles.time}>{formatTime(currentTime)}</Text>
-        <Text style={styles.time}>{formatTime(duration)}</Text>
-      </View>
-    </>
-  );
-});
-ProgressSection.displayName = 'ProgressSection';
-
 const PlayPauseButton = memo(({
   onToggle,
 }: {
@@ -269,7 +214,7 @@ const ExpandedLyrics = memo(({
   onToggleSync: () => void;
   onCollapse: () => void;
 }): React.JSX.Element => {
-  const { currentTime, duration, playing } = useProgress();
+  const { currentTime } = useProgress();
   const lyricsTime = currentTime + offset;
   const activeLine = lines[activeLineIndex(lines, lyricsTime)];
   const shareActiveLine = useCallback((): void => {
@@ -311,8 +256,6 @@ const ExpandedLyrics = memo(({
       <LyricsView
         lines={lines}
         currentTime={lyricsTime}
-        duration={duration}
-        playing={playing}
         onSeekLine={onSeekLine}
         onShareLine={onShareLine}
       />
@@ -513,7 +456,7 @@ export const PlayerScreen = ({
           />
         ) : null}
 
-        <ProgressSection onSeek={seekTo} />
+        <SeekBar key={current.id} onSeek={seekTo} tvFocusable />
 
         <View style={styles.controls}>
           <FocusPressable
@@ -653,11 +596,6 @@ const styles = StyleSheet.create({
   artist: { color: colors.muted, fontSize: sizes.bodyFont, textAlign: 'center', marginTop: 4 },
   autoSyncBadge: { color: colors.cyan, textAlign: 'center', marginTop: 6, fontSize: sizes.smallFont, fontWeight: '700' },
   // Área táctil >=44dp aunque la pista visual sea de 5dp.
-  progressTouch: { paddingVertical: 20, marginTop: 8, justifyContent: 'center' },
-  progressTrack: { height: 5, borderRadius: 3, backgroundColor: colors.surfaceHigh, overflow: 'hidden' },
-  progressFill: { height: 5, backgroundColor: colors.cyan },
-  times: { flexDirection: 'row', justifyContent: 'space-between' },
-  time: { color: colors.muted, fontSize: sizes.smallFont },
   seekRow: { flexDirection: 'row', justifyContent: 'center', flexWrap: 'wrap', gap: 10, marginTop: 14 },
   smallBtn: {
     flexDirection: 'row',

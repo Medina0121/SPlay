@@ -521,7 +521,7 @@ export const MusicScreen = ({
             <Text style={styles.emptyText}>
               En TV el selector de carpeta puede no estar disponible en todos los
               boxes. En ese caso, Descargas puede usar el servidor de la red local
-              (Ajustes › Avanzado).
+              (Ajustes › TV).
             </Text>
           ) : null}
         </View>
