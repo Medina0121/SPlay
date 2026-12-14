@@ -6,6 +6,7 @@
 // WebVTT para que el karaoke se vea en la TV con Cast.
 import * as Network from 'expo-network';
 import Constants, { AppOwnership, ExecutionEnvironment } from 'expo-constants';
+import { NativeModules, TurboModuleRegistry } from 'react-native';
 import type { Track } from '../types';
 
 export type TvDevice = {
@@ -20,23 +21,57 @@ export const isExpoGo =
   Constants.executionEnvironment === ExecutionEnvironment.StoreClient ||
   Constants.appOwnership === AppOwnership.Expo;
 
-// Módulos nativos solo en build propio. En Expo Go se degrada con
-// mensaje humano, sin tronar ni mostrar jerga.
+// Disponibilidad nativa REAL, no solo Expo Go: el JS de
+// react-native-google-cast carga aunque su nativo sea null (Expo Go
+// y builds sin el módulo), y useDevices() truena con
+// «Cannot read property 'getDevices' of null». Por eso se exige el
+// módulo nativo presente, con sus métodos, antes de cualquier
+// hook o llamada Cast/UDP.
+const nativeModule = (name: string): any | null => {
+  try {
+    return NativeModules[name] ?? TurboModuleRegistry.get(name) ?? null;
+  } catch {
+    return null;
+  }
+};
+
+const hasMethods = (mod: any, methods: string[]): boolean =>
+  !!mod && methods.every((m) => typeof mod[m] === 'function');
+
+export const castNativeAvailable =
+  !isExpoGo &&
+  hasMethods(nativeModule('RNGCDiscoveryManager'), ['getDevices', 'startDiscovery']) &&
+  hasMethods(nativeModule('RNGCCastContext'), ['getCastState']);
+
+export const udpNativeAvailable =
+  !isExpoGo && hasMethods(nativeModule('UdpSockets'), ['createSocket']);
+
+export const tvTransmitAvailable = castNativeAvailable || udpNativeAvailable;
+
+// Módulos nativos solo en build propio con el nativo presente. En
+// Expo Go se degrada con mensaje humano, sin tronar ni jerga.
 export const loadGoogleCast = (): any | null => {
-  if (isExpoGo) return null;
+  if (!castNativeAvailable) return null;
   try {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
-    return require('react-native-google-cast');
+    const mod = require('react-native-google-cast');
+    if (
+      typeof mod?.useDevices !== 'function' ||
+      typeof mod?.useRemoteMediaClient !== 'function' ||
+      typeof mod?.CastContext?.getSessionManager !== 'function'
+    ) return null;
+    return mod;
   } catch {
     return null;
   }
 };
 
 const loadUdp = (): any | null => {
-  if (isExpoGo) return null;
+  if (!udpNativeAvailable) return null;
   try {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
-    return require('react-native-udp').default;
+    const dgram = require('react-native-udp').default;
+    return typeof dgram?.createSocket === 'function' ? dgram : null;
   } catch {
     return null;
   }

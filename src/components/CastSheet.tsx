@@ -11,20 +11,26 @@ import type { Track } from '../types';
 import { useApp, useProgress } from '../state/AppProvider';
 import { Cover, FocusPressable } from './ui';
 import {
-  castUrls, discoverDlna, dlnaControl, dlnaPlay, isExpoGo, loadGoogleCast,
-  type TvDevice,
+  castUrls, discoverDlna, dlnaControl, dlnaPlay, loadGoogleCast,
+  tvTransmitAvailable, type TvDevice,
 } from '../services/cast';
 
+// Solo existe si el nativo Cast está presente de verdad; en Expo Go
+// es null y ningún hook Cast se monta.
 const googleCast = loadGoogleCast();
 
-const SheetBody = ({ onClose }: { onClose: () => void }): React.JSX.Element => {
+type SheetCoreProps = {
+  onClose: () => void;
+  castDevices: any[];
+  client: any;
+  sessionManager: any;
+};
+
+const SheetBody = ({ onClose, castDevices, client, sessionManager }: SheetCoreProps): React.JSX.Element => {
   const app = useApp();
   const { playing } = useProgress();
-  const castDevices: any[] = googleCast ? googleCast.useDevices() : [];
-  const client = googleCast ? googleCast.useRemoteMediaClient() : null;
-  const sessionManager = googleCast ? googleCast.CastContext.getSessionManager() : null;
   const [dlna, setDlna] = useState<TvDevice[]>([]);
-  const [scanning, setScanning] = useState(true);
+  const [scanning, setScanning] = useState(tvTransmitAvailable);
   const [selected, setSelected] = useState<TvDevice | null>(null);
   const [castIndex, setCastIndex] = useState(Math.max(0, app.currentIndex));
   const [remotePlaying, setRemotePlaying] = useState(false);
@@ -57,6 +63,7 @@ const SheetBody = ({ onClose }: { onClose: () => void }): React.JSX.Element => {
   }, []);
 
   useEffect(() => {
+    if (!tvTransmitAvailable) return;
     const id = ++scanRef.current;
     discoverDlna().then((found) => {
       if (scanRef.current !== id) return;
@@ -77,8 +84,8 @@ const SheetBody = ({ onClose }: { onClose: () => void }): React.JSX.Element => {
       let remote = client;
       for (let i = 0; i < 20 && !remote; i += 1) {
         await new Promise((r) => setTimeout(r, 500));
-        remote = googleCast.CastContext.getSessionManager()
-          .getCurrentCastSession()?.getRemoteMediaClient?.() ?? null;
+        remote = sessionManager
+          ?.getCurrentCastSession?.()?.getRemoteMediaClient?.() ?? null;
       }
       if (!remote) throw new Error('La TV tardó en responder. Inténtalo otra vez.');
       await remote.loadMedia({
@@ -165,14 +172,14 @@ const SheetBody = ({ onClose }: { onClose: () => void }): React.JSX.Element => {
         </FocusPressable>
       </View>
 
-      {isExpoGo ? (
+      {!tvTransmitAvailable ? (
         <Text style={styles.help}>
           La transmisión a TV funciona en la app instalada. En esta vista previa
           solo se muestra cómo se verá.
         </Text>
       ) : null}
 
-      {scanning ? (
+      {!tvTransmitAvailable ? null : scanning ? (
         <View style={styles.scanRow} accessibilityLiveRegion="polite">
           <ActivityIndicator color={colors.cyan} />
           <Text style={styles.help}>Buscando TVs en la red de casa…</Text>
@@ -204,10 +211,12 @@ const SheetBody = ({ onClose }: { onClose: () => void }): React.JSX.Element => {
         </FocusPressable>
       ))}
 
-      <FocusPressable style={styles.secondary} onPress={scan} accessibilityLabel="Buscar otra vez">
-        <Ionicons name="refresh" size={18} color={colors.cyan} />
-        <Text style={styles.secondaryText}>Buscar otra vez</Text>
-      </FocusPressable>
+      {tvTransmitAvailable ? (
+        <FocusPressable style={styles.secondary} onPress={scan} accessibilityLabel="Buscar otra vez">
+          <Ionicons name="refresh" size={18} color={colors.cyan} />
+          <Text style={styles.secondaryText}>Buscar otra vez</Text>
+        </FocusPressable>
+      ) : null}
 
       {message ? <Text style={styles.message} accessibilityLiveRegion="polite">{message}</Text> : null}
 
@@ -253,6 +262,59 @@ const SheetBody = ({ onClose }: { onClose: () => void }): React.JSX.Element => {
   );
 };
 
+// Hooks Cast incondicionales: este componente SOLO se monta si el
+// nativo está presente (googleCast no null). En Expo Go nunca entra.
+const NativeCastSheetBody = ({ onClose }: { onClose: () => void }): React.JSX.Element => {
+  const castDevices: any[] = googleCast.useDevices();
+  const client = googleCast.useRemoteMediaClient();
+  const sessionManager = googleCast.CastContext.getSessionManager();
+  return (
+    <SheetBody
+      onClose={onClose}
+      castDevices={castDevices}
+      client={client}
+      sessionManager={sessionManager}
+    />
+  );
+};
+
+const CastSheetContent = ({ onClose }: { onClose: () => void }): React.JSX.Element =>
+  googleCast ? (
+    <NativeCastSheetBody onClose={onClose} />
+  ) : (
+    <SheetBody onClose={onClose} castDevices={[]} client={null} sessionManager={null} />
+  );
+
+// Boundary local: si algo de Cast/DLNA truena, la hoja muestra un
+// mensaje humano y la app sigue viva.
+class CastSheetBoundary extends React.Component<
+  { onClose: () => void; children: React.ReactNode },
+  { failed: boolean }
+> {
+  state = { failed: false };
+
+  static getDerivedStateFromError = (): { failed: boolean } => ({ failed: true });
+
+  render = (): React.ReactNode => {
+    if (!this.state.failed) return this.props.children;
+    return (
+      <View style={styles.sheet}>
+        <View style={styles.header}>
+          <Ionicons name="tv-outline" size={24} color={colors.cyan} />
+          <Text style={styles.title} accessibilityRole="header">Transmitir a TV</Text>
+          <FocusPressable style={styles.iconBtn} onPress={this.props.onClose} accessibilityLabel="Cerrar">
+            <Ionicons name="close" size={22} color={colors.text} />
+          </FocusPressable>
+        </View>
+        <Text style={styles.help}>
+          No se pudo abrir la transmisión en este momento. La música sigue
+          sonando en el celular.
+        </Text>
+      </View>
+    );
+  };
+}
+
 export const CastButton = ({ compact = false }: { compact?: boolean }): React.JSX.Element | null => {
   const [open, setOpen] = useState(false);
   if (isTV) return null;
@@ -269,7 +331,9 @@ export const CastButton = ({ compact = false }: { compact?: boolean }): React.JS
       </FocusPressable>
       <Modal visible={open} transparent animationType="slide" onRequestClose={() => setOpen(false)}>
         <View style={styles.backdrop}>
-          <SheetBody onClose={() => setOpen(false)} />
+          <CastSheetBoundary onClose={() => setOpen(false)}>
+            <CastSheetContent onClose={() => setOpen(false)} />
+          </CastSheetBoundary>
         </View>
       </Modal>
     </>
