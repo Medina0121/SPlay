@@ -35,9 +35,17 @@ jobs:
         with: { node-version: '22', cache: npm }
       - uses: actions/setup-java@v5
         with: { distribution: temurin, java-version: '17' }
+      # Expo 58/RN 0.88 exige compileSdk 37, buildTools 37.0.0 y NDK
+      # 27.1.12297006 (ExpoRootProjectPlugin.kt). OJO: el paquete SDK se
+      # llama platforms;android-37.0, no android-37 (verificado en
+      # dl.google.com/android/repository/repository2-3.xml); con el nombre
+      # corto sdkmanager falla y tumba el job en segundos.
       - uses: android-actions/setup-android@v3
-        with:
-          packages: 'platform-tools build-tools;37.0.0 platforms;android-37 ndk;27.1.12297006'
+      - name: Instalar SDK 37 y aceptar licencias
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager --install 'platform-tools' 'build-tools;37.0.0' 'platforms;android-37.0' 'ndk;27.1.12297006'
+          sdkmanager --list_installed | grep -E 'platform-tools|build-tools;37|platforms;android-37|ndk;27'
       - name: Revisar secretos
         if: github.event_name == 'push' || inputs.signed
         env:
