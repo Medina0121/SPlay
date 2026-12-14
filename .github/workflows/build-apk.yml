@@ -40,12 +40,28 @@ jobs:
       # llama platforms;android-37.0, no android-37 (verificado en
       # dl.google.com/android/repository/repository2-3.xml); con el nombre
       # corto sdkmanager falla y tumba el job en segundos.
-      - uses: android-actions/setup-android@v3
+      # Sin action de setup Android: en el run 4 tronó sola con
+      # "Failed to find package 'tools'" antes de este paso. El runner
+      # ubuntu ya trae Android SDK y sdkmanager preinstalados.
       - name: Instalar SDK 37 y aceptar licencias
         run: |
-          yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager --install 'platform-tools' 'build-tools;37.0.0' 'platforms;android-37.0' 'ndk;27.1.12297006'
-          sdkmanager --list_installed | grep -E 'platform-tools|build-tools;37|platforms;android-37|ndk;27'
+          SDKMANAGER="$(command -v sdkmanager || true)"
+          if [ -z "$SDKMANAGER" ]; then
+            for candidate in \
+              "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+              "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" \
+              "/usr/local/lib/android/sdk/cmdline-tools/latest/bin/sdkmanager"; do
+              if [ -x "$candidate" ]; then SDKMANAGER="$candidate"; break; fi
+            done
+          fi
+          test -n "$SDKMANAGER" || { echo 'No se encontró sdkmanager preinstalado'; echo "ANDROID_HOME=$ANDROID_HOME"; ls -la "$ANDROID_HOME" || true; exit 1; }
+          echo "sdkmanager: $SDKMANAGER"
+          export ANDROID_HOME="${ANDROID_HOME:-$(dirname "$(dirname "$(dirname "$(dirname "$SDKMANAGER")")")")}"
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
+          yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses >/dev/null || true
+          "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --install 'platform-tools' 'build-tools;37.0.0' 'platforms;android-37.0' 'ndk;27.1.12297006'
+          "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --list_installed | grep -E 'platform-tools|build-tools;37|platforms;android-37|ndk;27'
       - name: Revisar secretos
         if: github.event_name == 'push' || inputs.signed
         env:
