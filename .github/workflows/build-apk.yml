@@ -1,0 +1,116 @@
+# APK celular y TV de S!Play. Release firmado con keystore de secretos.
+# Manual: Actions > Build APK > Run workflow > version v1.0.0
+# signed=false genera APK debug instalable para probar hoy, sin secretos
+# y sin publicar release. El debug de Expo/RN release? Se compila
+# assembleRelease con firma debug del template para llevar bundle JS;
+# no sirve para actualizaciones encima del firmado.
+name: Build APK
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Versión del release (ej. v1.0.0)'
+        required: true
+        default: 'v1.0.0'
+      signed:
+        description: 'Firmado con keystore de secretos y publicar release'
+        type: boolean
+        required: true
+        default: true
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  build:
+    name: APK ${{ matrix.variant }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [phone, tv]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with: { node-version: '22', cache: npm }
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: '17' }
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools build-tools;35.0.0 platforms;android-35'
+      - name: Revisar secretos
+        if: github.event_name == 'push' || inputs.signed
+        env:
+          KS: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KP: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KA: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEP: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          test -n "$KS" || { echo 'Falta ANDROID_KEYSTORE_BASE64'; exit 1; }
+          test -n "$KP" || { echo 'Falta ANDROID_KEYSTORE_PASSWORD'; exit 1; }
+          test -n "$KA" || { echo 'Falta ANDROID_KEY_ALIAS'; exit 1; }
+          test -n "$KEP" || { echo 'Falta ANDROID_KEY_PASSWORD'; exit 1; }
+      - run: npm ci
+      - name: Iconos
+        run: node scripts/generar-iconos.mjs
+      - name: Prebuild
+        env:
+          EXPO_TV: ${{ matrix.variant == 'tv' && '1' || '' }}
+        run: npx expo prebuild --platform android --non-interactive --clean
+      - name: Verificar TV leanback y Cast fijado
+        if: matrix.variant == 'tv'
+        run: |
+          grep -R "android.software.leanback" android/app/src/main/AndroidManifest.xml
+          grep -R "22.3.1" android/build.gradle android/app/build.gradle || true
+          ! grep -R "play-services-cast-framework:+" android || true
+      - name: Keystore
+        if: github.event_name == 'push' || inputs.signed
+        env:
+          KS: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KP: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          printf '%s' "$KS" | tr -d ' \n\r\t' | base64 -di > android/app/release.keystore
+          keytool -list -keystore android/app/release.keystore -storepass "$KP" >/dev/null
+      - name: Compilar firmado
+        if: github.event_name == 'push' || inputs.signed
+        working-directory: android
+        env:
+          KP: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KA: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEP: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: ./gradlew :app:assembleRelease --no-daemon -Pandroid.injected.signing.store.file="$GITHUB_WORKSPACE/android/app/release.keystore" -Pandroid.injected.signing.store.password="$KP" -Pandroid.injected.signing.key.alias="$KA" -Pandroid.injected.signing.key.password="$KEP"
+      - name: Compilar prueba sin secretos
+        if: github.event_name == 'workflow_dispatch' && !inputs.signed
+        working-directory: android
+        run: ./gradlew :app:assembleRelease --no-daemon
+      - name: Renombrar y verificar bundle
+        run: |
+          mkdir -p out
+          cp android/app/build/outputs/apk/release/app-release.apk "out/SPlay-${{ matrix.variant }}.apk"
+          unzip -l "out/SPlay-${{ matrix.variant }}.apk" | grep -E 'index.android.bundle|classes.dex'
+          ls -lh out/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: splay-${{ matrix.variant }}-apk
+          path: out/SPlay-${{ matrix.variant }}.apk
+          if-no-files-found: error
+  release:
+    if: github.event_name == 'push' || inputs.signed
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { path: apks, merge-multiple: true }
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || inputs.version }}
+          name: S!Play ${{ github.ref_type == 'tag' && github.ref_name || inputs.version }}
+          body: |
+            APK de S!Play para instalar por sideload.
+            - SPlay-phone.apk: celular Android.
+            - SPlay-tv.apk: Android TV.
+            Firmados con la llave del proyecto; la actualización in-app usa estos archivos.
+          files: |
+            apks/SPlay-phone.apk
+            apks/SPlay-tv.apk
+          fail_on_unmatched_files: true
