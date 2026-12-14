@@ -9,6 +9,7 @@ import { colors, isTV, sizes } from '../theme';
 import { useApp, useProgress } from '../state/AppProvider';
 import { Cover, FocusPressable, PlayerErrorBanner } from './ui';
 import { SeekBar } from './SeekBar';
+import { CastButton } from './CastSheet';
 
 const PlayPauseButton = memo(({
   onToggle,
@@ -93,6 +94,7 @@ export const MiniPlayer = ({
               color={favorite ? colors.accent : colors.muted}
             />
           </FocusPressable>
+          <CastButton compact />
           <PlayPauseButton onToggle={app.togglePlay} />
           <FocusPressable style={styles.iconBtn} onPress={onNext} accessibilityLabel="Siguiente">
             <Ionicons name="play-skip-forward" size={isTV ? 28 : 22} color={colors.text} />

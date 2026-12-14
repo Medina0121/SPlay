@@ -10,7 +10,11 @@
         "android.permission.FOREGROUND_SERVICE",
         "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK",
         "android.permission.POST_NOTIFICATIONS",
-        "android.permission.MODIFY_AUDIO_SETTINGS"
+        "android.permission.MODIFY_AUDIO_SETTINGS",
+        "android.permission.INTERNET",
+        "android.permission.ACCESS_NETWORK_STATE",
+        "android.permission.ACCESS_WIFI_STATE",
+        "android.permission.CHANGE_WIFI_MULTICAST_STATE"
       ]
     },
     "icon": "./assets/images/icon.png",
@@ -58,7 +62,8 @@
           "icon": "./assets/images/adaptive-icon.png",
           "color": "#FF2E88"
         }
-      ]
+      ],
+      "react-native-google-cast"
     ],
     "scheme": "splay",
     "slug": "splay",

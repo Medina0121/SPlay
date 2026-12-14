@@ -19,6 +19,7 @@ import {
   PlayerErrorBanner,
 } from '../components/ui';
 import { LyricsSyncControl } from '../components/LyricsSync';
+import { CastButton } from '../components/CastSheet';
 import { getCoverPalette } from '../services/palette';
 import { LinearGradient } from 'expo-linear-gradient';
 import { activeLineIndex } from '../services/lrc';
@@ -112,6 +113,7 @@ const StageControls = memo(({
         />
         <Text style={[styles.exitText, party && styles.exitTextActive]}>Fiesta</Text>
       </FocusPressable>
+      <CastButton />
       {activeLine ? (
         <FocusPressable
           style={styles.exitBtn}

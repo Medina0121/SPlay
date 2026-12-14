@@ -1,66 +1,20 @@
 // Ajustes: biblioteca, reproducción, TV, letra/karaoke y acerca
-// de. La conexión con TV tiene sección propia y visible: en el
-// celular muestra la IP para capturarla en la TV; en la TV se
-// captura la IP del celular. Sin descubrimiento automático: la
-// red local no ofrece una ruta sin permisos invasivos.
+// de. Transmitir a TV se hace con el botón de TV: escanea la red
+// de casa y se elige el dispositivo, sin direcciones ni ajustes.
 
-import React, { useEffect, useState } from 'react';
-import { ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
+import React, { useState } from 'react';
+import { ScrollView, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
-import * as Clipboard from 'expo-clipboard';
-import * as Network from 'expo-network';
 import { colors, isTV, sizes } from '../theme';
 import { useApp } from '../state/AppProvider';
 import { pickMusicDirectory } from '../services/library';
 import { FocusPressable } from '../components/ui';
 import { SleepTimerControl } from '../components/SleepTimer';
+import { CastButton } from '../components/CastSheet';
 
 export const SettingsScreen = (): React.JSX.Element => {
   const app = useApp();
-  const [host, setHost] = useState(app.settings.serverHost);
-  const [port, setPort] = useState(app.settings.serverPort);
   const [libraryMessage, setLibraryMessage] = useState<string | null>(null);
-  const [serverMessage, setServerMessage] = useState<string | null>(null);
-  const [deviceIp, setDeviceIp] = useState<string | null>(null);
-  const [copied, setCopied] = useState(false);
-  // Los ajustes cargan async: si llegan despues del primer render,
-  // los campos se sincronizan una vez (patron de ajuste en render).
-  const [syncedFrom, setSyncedFrom] = useState('');
-  const settingsKey = `${app.settings.serverHost}:${app.settings.serverPort}`;
-  if (syncedFrom !== settingsKey) {
-    setSyncedFrom(settingsKey);
-    setHost(app.settings.serverHost);
-    setPort(app.settings.serverPort);
-  }
-
-  const saveServer = (): void => {
-    app.updateSettings({ serverHost: host.trim() || '127.0.0.1', serverPort: port.trim() || '3000' });
-    setServerMessage('Dirección guardada. Comprobando la conexión…');
-    setTimeout(() => {
-      app.refreshServer().catch(() => undefined);
-    }, 150);
-  };
-
-  useEffect(() => {
-    let alive = true;
-    Network.getIpAddressAsync()
-      .then((ip) => {
-        if (alive) setDeviceIp(ip && ip !== '0.0.0.0' ? ip : null);
-      })
-      .catch(() => {
-        if (alive) setDeviceIp(null);
-      });
-    return () => {
-      alive = false;
-    };
-  }, []);
-
-  const copyIp = async (): Promise<void> => {
-    if (!deviceIp) return;
-    await Clipboard.setStringAsync(deviceIp).catch(() => undefined);
-    setCopied(true);
-  };
-
   const chooseFolder = async (): Promise<void> => {
     const uri = await pickMusicDirectory().catch(() => null);
     if (uri) {
@@ -69,7 +23,7 @@ export const SettingsScreen = (): React.JSX.Element => {
     } else {
       setLibraryMessage(
         isTV
-          ? 'El selector de carpeta no está disponible en esta TV. La conexión con el celular se configura en la sección TV.'
+          ? 'El selector de carpeta no está disponible en esta TV.'
           : 'Sin cambios: no se seleccionó carpeta.',
       );
     }
@@ -133,100 +87,14 @@ export const SettingsScreen = (): React.JSX.Element => {
       <View style={styles.tvCard}>
         <View style={styles.statusRow}>
           <Ionicons name="tv-outline" size={22} color={colors.cyan} />
-          <Text style={styles.tvTitle}>
-            {isTV ? 'Conexión con el celular' : 'Ver en la TV'}
-          </Text>
-          <View
-            style={[
-              styles.dot,
-              {
-                backgroundColor:
-                  app.serverOnline === null
-                    ? colors.warn
-                    : app.serverOnline
-                      ? colors.ok
-                      : colors.danger,
-              },
-            ]}
-          />
-          <Text style={styles.statusText}>
-            {app.serverOnline === null
-              ? 'Comprobando…'
-              : app.serverOnline
-                ? 'Conectado'
-                : 'Sin conexión'}
-          </Text>
+          <Text style={styles.tvTitle}>Transmitir a TV</Text>
         </View>
         <Text style={styles.help}>
           {isTV
-            ? 'La TV usa las descargas del celular por la red WiFi. Se captura la IP que muestra S!Play en el celular, en Ajustes › TV, y se prueba la conexión. El modo fiesta de Karaoke se activa solo en TV.'
-            : 'La TV corre S!Play y se conecta a este celular por la misma red WiFi. En la TV se abre Ajustes › TV y se captura esta IP. El servidor se inicia en Termux con pnpm start:web.'}
+            ? 'El modo fiesta de Karaoke se activa solo en TV.'
+            : 'Se toca el botón, se elige la TV de la red de casa y la música con karaoke suena en la TV. No se instala nada en la TV.'}
         </Text>
-        {!isTV ? (
-          <View style={styles.row}>
-            <View style={styles.ipBox}>
-              <Text style={styles.fieldLabel}>IP de este celular</Text>
-              <Text style={styles.ipText} selectable>
-                {deviceIp ?? 'Sin red WiFi detectada'}
-              </Text>
-            </View>
-            <FocusPressable
-              style={styles.secondaryBtn}
-              onPress={copyIp}
-              accessibilityRole="button"
-              accessibilityLabel="Copiar la IP del celular"
-              accessibilityState={{ disabled: !deviceIp }}
-            >
-              <Ionicons name="copy-outline" size={18} color={colors.cyan} />
-              <Text style={styles.secondaryBtnText}>{copied ? 'Copiada' : 'Copiar IP'}</Text>
-            </FocusPressable>
-          </View>
-        ) : null}
-        <View style={styles.row}>
-          <View style={styles.hostField}>
-            <Text style={styles.fieldLabel}>
-              {isTV ? 'IP del celular' : 'Dirección del servidor'}
-            </Text>
-            <TextInput
-              value={host}
-              onChangeText={setHost}
-              placeholder={isTV ? '192.168.1.50' : '127.0.0.1'}
-              placeholderTextColor={colors.muted}
-              style={styles.input}
-              autoCapitalize="none"
-              autoCorrect={false}
-              keyboardType="numbers-and-punctuation"
-              accessibilityLabel={isTV ? 'IP del celular' : 'Dirección del servidor'}
-            />
-          </View>
-          <View style={styles.portField}>
-            <Text style={styles.fieldLabel}>Puerto</Text>
-            <TextInput
-              value={port}
-              onChangeText={setPort}
-              placeholder="3000"
-              placeholderTextColor={colors.muted}
-              style={styles.input}
-              keyboardType="number-pad"
-              accessibilityLabel="Puerto del servidor"
-            />
-          </View>
-        </View>
-        <View style={styles.row}>
-          <FocusPressable
-            style={styles.primaryBtn}
-            onPress={saveServer}
-            accessibilityRole="button"
-            accessibilityLabel="Guardar y probar la conexión"
-          >
-            <Text style={styles.primaryBtnText}>Guardar y probar conexión</Text>
-          </FocusPressable>
-          <Text style={styles.statusText}>{app.baseUrl}</Text>
-        </View>
-        {serverMessage ? <Text style={styles.message}>{serverMessage}</Text> : null}
-        <Text style={styles.help}>
-          Sin contraseña: la conexión debe quedarse en la red local de casa.
-        </Text>
+        {isTV ? null : <CastButton />}
       </View>
 
       <Text style={styles.section} accessibilityRole="header">
@@ -243,7 +111,7 @@ export const SettingsScreen = (): React.JSX.Element => {
       </Text>
       <Text style={styles.help}>
         S!Play reproduce la biblioteca local con letra sincronizada y karaoke.
-        Las descargas usan spo-server en la red local.
+        Las descargas y la transmisión a TV usan la red local de casa.
       </Text>
 
     </ScrollView>
