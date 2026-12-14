@@ -33,8 +33,17 @@ import {
 } from '../services/lyricsOffset';
 import { parseLrc } from '../services/lrc';
 import { detectAutoOffset } from '../services/autoSync';
-import { loadPlayStats, savePlayStats, type PlayStats } from '../services/stats';
+import {
+  loadPlayStats,
+  meaningfulThresholdSec,
+  mergePlayStats,
+  recordMeaningfulPlay,
+  savePlayStats,
+  type PlayStats,
+} from '../services/stats';
 import { loadFavorites, saveFavorites } from '../services/favorites';
+
+export { useBackHandler } from './backHandler';
 
 // Servicio de fondo + pantalla de bloqueo: SOLO en build de
 // producción propio. En Expo Go de Arturo (SDK 58) ni
@@ -53,6 +62,9 @@ export type RepeatMode = 'off' | 'all' | 'one';
 export type SleepMode = 'off' | 'minutes' | 'endOfTrack';
 
 type AppState = {
+  // false hasta que ajustes/favoritos/estadísticas/offsets cargaron:
+  // la UI no debe pintar ni mutar nada antes (compuerta en App.tsx).
+  hydrated: boolean;
   settings: Settings;
   updateSettings: (patch: Partial<Settings>) => void;
   baseUrl: string;
@@ -70,6 +82,8 @@ type AppState = {
   shuffle: boolean;
   repeat: RepeatMode;
   playerError: string | null;
+  retryCurrent: () => void;
+  dismissPlayerError: () => void;
   playStats: PlayStats;
   favorites: string[];
   isFavorite: (trackId: string) => boolean;
@@ -109,6 +123,7 @@ export type ProgressState = {
   duration: number;
   sleepMode: SleepMode;
   sleepRemainingSec: number | null;
+  sleepMinutes: number | null;
 };
 const ProgressContext = createContext<ProgressState>({
   playing: false,
@@ -116,6 +131,7 @@ const ProgressContext = createContext<ProgressState>({
   duration: 0,
   sleepMode: 'off',
   sleepRemainingSec: null,
+  sleepMinutes: null,
 });
 export const useProgress = (): ProgressState => useContext(ProgressContext);
 
@@ -141,23 +157,57 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
   const [currentIndex, setCurrentIndex] = useState(-1);
   const [shuffle, setShuffle] = useState(false);
   const [repeat, setRepeat] = useState<RepeatMode>('off');
-  const [playerError, setPlayerError] = useState<string | null>(null);
+  // Error lanzado en JS al cargar la pista; el error nativo se
+  // deriva de status.error más abajo (sin setState en efecto).
+  const [manualPlayerError, setManualPlayerError] = useState<string | null>(null);
+  const [dismissedErrorKey, setDismissedErrorKey] = useState<string | null>(null);
   const [playStats, setPlayStats] = useState<PlayStats>({});
   const [favorites, setFavorites] = useState<string[]>([]);
   const [lyricsOffsets, setLyricsOffsets] = useState<LyricsOffsets>({});
   const [sleepMode, setSleepMode] = useState<SleepMode>('off');
   const [sleepEndsAt, setSleepEndsAt] = useState<number | null>(null);
   const [sleepNow, setSleepNow] = useState(() => Date.now());
-  const sleepModeRef = useRef<SleepMode>('off');
-  const lastCountedRef = useRef<{ id: string; at: number }>({ id: '', at: 0 });
-  const finishedRef = useRef<string | null>(null);
-  const statusRef = useRef({ playing: false, currentTime: 0 });
+  const [sleepMinutes, setSleepMinutesState] = useState<number | null>(null);
+  const [hydrated, setHydrated] = useState(false);
+  // Pista que se mandó a reproducir y si ya se vio el estado de
+  // carga posterior: sirve para confirmar que status.duration es
+  // de ESTA pista y no el resto de la anterior (auto-sincronía).
+  const startedRef = useRef<{ id: string; at: number; sawUnloaded: boolean }>({
+    id: '',
+    at: 0,
+    sawUnloaded: false,
+  });
 
-  const player = useAudioPlayer(null, { updateInterval: 500 });
+  const sleepModeRef = useRef<SleepMode>('off');
+  // Sesión de escucha para stats: segundos realmente oídos de la
+  // pista actual. Solo al pasar el umbral significativo se suma
+  // una reproducción (ver services/stats.ts).
+  const playSessionRef = useRef({
+    id: '',
+    listenedSec: 0,
+    counted: false,
+    lastPosition: 0,
+    lastTickAt: 0,
+    wasPlaying: false,
+  });
+  const finishedRef = useRef<string | null>(null);
+  const statusRef = useRef({ playing: false, currentTime: 0, error: null as string | null });
+
+  // keepAudioSessionActive solo en build propio: mantiene vivos
+  // los controles de bloqueo al pausar sin pedir el servicio de
+  // fondo en Expo Go (ver canUseBackgroundAudio).
+  const player = useAudioPlayer(null, {
+    updateInterval: 500,
+    keepAudioSessionActive: canUseBackgroundAudio,
+  });
   const status = useAudioPlayerStatus(player);
   useEffect(() => {
-    statusRef.current = { playing: status.playing, currentTime: status.currentTime };
-  }, [status.playing, status.currentTime]);
+    statusRef.current = {
+      playing: status.playing,
+      currentTime: status.currentTime,
+      error: status.error,
+    };
+  }, [status.playing, status.currentTime, status.error]);
   const current = currentIndex >= 0 ? (queue[currentIndex] ?? null) : null;
   const baseUrl = useMemo(() => serverBaseUrl(settings), [settings]);
 
@@ -189,20 +239,37 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
 
   useEffect(() => {
     let alive = true;
-    loadPlayStats().then((loaded) => { if (alive) setPlayStats(loaded); }).catch(() => undefined);
-    loadFavorites().then((loaded) => { if (alive) setFavorites(loaded); }).catch(() => undefined);
-    loadLyricsOffsets().then((loaded) => { if (alive) setLyricsOffsets(loaded); }).catch(() => undefined);
-    loadSettings().then((loaded) => {
-      if (alive) setSettings(loaded);
+    // Compuerta de hidratación: hasta que las cuatro cargas
+    // terminan (bien o mal) la UI muestra carga y los mutadores
+    // que persisten no escriben; así un toque temprano no pisa lo
+    // guardado con los valores por defecto ni se escanea la
+    // biblioteca antes de conocer la carpeta guardada.
+    Promise.allSettled([
+      loadPlayStats().then((loaded) => {
+        // Merge, no reemplazo: si algo se contó mientras cargaba
+        // el historial, no se pierde.
+        if (alive) setPlayStats((prev) => mergePlayStats(loaded, prev));
+      }),
+      loadFavorites().then((loaded) => { if (alive) setFavorites(loaded); }),
+      loadLyricsOffsets().then((loaded) => { if (alive) setLyricsOffsets(loaded); }),
+      loadSettings().then((loaded) => { if (alive) setSettings(loaded); }),
+    ]).then(() => {
+      if (alive) setHydrated(true);
     }).catch(() => undefined);
     // Ver canUseBackgroundAudio: en Expo Go/dev pedir fondo
     // arranca un servicio que no puede enlazarse y sale el
     // Console Error "Failed to start the expo-audio playback
     // service". Solo en build de producción propio.
+    // Modo explícito completo según AudioMode de expo-audio
+    // SDK 58: doNotMix es requisito de los controles de bloqueo;
+    // no se graba ni se ruta al auricular.
     setAudioModeAsync({
       playsInSilentMode: true,
       shouldPlayInBackground: canUseBackgroundAudio,
       interruptionMode: 'doNotMix',
+      allowsRecording: false,
+      allowsBackgroundRecording: false,
+      shouldRouteThroughEarpiece: false,
     }).catch(() => undefined);
     return () => {
       alive = false;
@@ -210,25 +277,29 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
   }, []);
 
   useEffect(() => {
+    if (!hydrated) return undefined;
     const timer = setTimeout(() => {
       rescan().catch(() => undefined);
       refreshServer().catch(() => undefined);
     }, 0);
     return () => clearTimeout(timer);
-  }, [rescan, refreshServer]);
+  }, [hydrated, rescan, refreshServer]);
 
   const updateSettings = useCallback((patch: Partial<Settings>): void => {
+    if (!hydrated) return;
     setSettings((prev) => {
       const nextSettings = { ...prev, ...patch };
       saveSettings(nextSettings).catch(() => undefined);
       return nextSettings;
     });
-  }, []);
+  }, [hydrated]);
 
   const startTrack = useCallback(
     (track: Track): void => {
-      setPlayerError(null);
+      setManualPlayerError(null);
+      setDismissedErrorKey(null);
       finishedRef.current = null;
+      startedRef.current = { id: track.id, at: Date.now(), sawUnloaded: false };
       try {
         player.replace({ uri: track.uri });
         // Ver canUseBackgroundAudio: fuera de build de
@@ -237,13 +308,31 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
         // puede capturar en JS.
         if (canUseBackgroundAudio) {
           try {
-            player.setActiveForLockScreen(true, {
-              title: track.title,
-              artist: track.artist,
-              albumTitle: track.collection,
-            });
+            // Sin botones de siguiente/anterior: con un solo
+            // AudioPlayer expo-audio no emite ese evento a JS y
+            // serían botones muertos; sí seek de 10 s, que el
+            // sistema resuelve sobre esta misma pista.
+            player.setActiveForLockScreen(
+              true,
+              {
+                title: track.title,
+                artist: track.artist,
+                albumTitle: track.collection,
+              },
+              {
+                showSeekForward: true,
+                showSeekBackward: true,
+                seekForwardIntervalSeconds: 10,
+                seekBackwardIntervalSeconds: 10,
+                showNextTrack: false,
+                showPreviousTrack: false,
+                isLiveStream: false,
+              },
+            );
             getCoverUri(track).then((artworkUrl) => {
-              if (artworkUrl) {
+              // La portada puede resolver ya con otra pista
+              // sonando: no pisar sus metadatos de bloqueo.
+              if (artworkUrl && startedRef.current.id === track.id) {
                 try {
                   player.updateLockScreenMetadata({
                     title: track.title,
@@ -261,36 +350,92 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
           }
         }
         player.play();
-        const now = Date.now();
-        if (lastCountedRef.current.id !== track.id || now - lastCountedRef.current.at > 30000) {
-          lastCountedRef.current = { id: track.id, at: now };
-          setPlayStats((prev) => {
-            const nextStats = {
-              ...prev,
-              [track.id]: { count: (prev[track.id]?.count ?? 0) + 1, lastAt: now },
-            };
-            savePlayStats(nextStats).catch(() => undefined);
-            return nextStats;
-          });
-        }
+        // Arrancar no cuenta: empieza una sesión de escucha nueva
+        // y el efecto de stats suma solo al pasar el umbral.
+        playSessionRef.current = {
+          id: track.id,
+          listenedSec: 0,
+          counted: false,
+          lastPosition: 0,
+          lastTickAt: Date.now(),
+          wasPlaying: false,
+        };
       } catch {
-        setPlayerError(`No se pudo reproducir "${track.title}". El archivo puede estar dañado o sin permiso.`);
+        setManualPlayerError(`No se pudo reproducir "${track.title}". El archivo puede estar dañado o sin permiso.`);
       }
     },
     [player],
   );
 
 
-  const applySleep = useCallback((mode: SleepMode, endsAt: number | null): void => {
-    sleepModeRef.current = mode;
-    setSleepMode(mode);
-    setSleepEndsAt(endsAt);
-    setSleepNow(Date.now());
-  }, []);
+  // Stats: acumula solo tiempo realmente oído. El avance de
+  // posición debe caber en el tiempo de reloj desde el tick
+  // anterior; así adelantar con seek no cuenta como escuchar y
+  // los ticks espaciados en segundo plano sí cuentan. Pausar no
+  // acumula. Al pasar el umbral (30 s o la mitad, lo menor) se
+  // suma 1 y lastAt queda en ese momento: eso alimenta Más
+  // escuchadas (count) y Recientes (lastAt) sin mezclarlos.
+  const statsTrackId = current?.id;
+  useEffect(() => {
+    if (!statsTrackId) return;
+    const session = playSessionRef.current;
+    const now = Date.now();
+    const position = status.currentTime;
+    if (session.id !== statsTrackId) {
+      playSessionRef.current = {
+        id: statsTrackId,
+        listenedSec: 0,
+        counted: false,
+        lastPosition: position,
+        lastTickAt: now,
+        wasPlaying: status.playing,
+      };
+      return;
+    }
+    // Repetir una / volver al inicio tras haber contado: es una
+    // escucha nueva y puede volver a contar.
+    if (session.counted && position < 2 && session.lastPosition - position > 3) {
+      session.listenedSec = 0;
+      session.counted = false;
+    } else if (status.playing && session.wasPlaying && !session.counted) {
+      const delta = position - session.lastPosition;
+      const wallSec = (now - session.lastTickAt) / 1000;
+      if (delta > 0 && delta <= wallSec + 1.5) session.listenedSec += delta;
+    }
+    session.lastPosition = position;
+    session.lastTickAt = now;
+    session.wasPlaying = status.playing;
+    if (session.counted || (!status.playing && !status.didJustFinish)) return;
+    const reachedThreshold =
+      session.listenedSec >= meaningfulThresholdSec(status.duration) ||
+      // Fin natural con duración desconocida o casi completa:
+      // escucharla entera cuenta aunque no hubiera duración.
+      (status.didJustFinish &&
+        session.listenedSec >= 10 &&
+        (status.duration <= 0 || session.listenedSec >= status.duration / 2));
+    if (!reachedThreshold) return;
+    session.counted = true;
+    setPlayStats((prev) => {
+      const nextStats = recordMeaningfulPlay(prev, statsTrackId, now);
+      savePlayStats(nextStats).catch(() => undefined);
+      return nextStats;
+    });
+  }, [statsTrackId, status.currentTime, status.duration, status.playing, status.didJustFinish]);
+
+  const applySleep = useCallback(
+    (mode: SleepMode, endsAt: number | null, minutes: number | null = null): void => {
+      sleepModeRef.current = mode;
+      setSleepMode(mode);
+      setSleepEndsAt(endsAt);
+      setSleepMinutesState(mode === 'minutes' ? minutes : null);
+      setSleepNow(Date.now());
+    },
+    [],
+  );
 
   const cancelSleep = useCallback((): void => applySleep('off', null), [applySleep]);
   const setSleepMinutes = useCallback(
-    (minutes: number): void => applySleep('minutes', Date.now() + minutes * 60000),
+    (minutes: number): void => applySleep('minutes', Date.now() + minutes * 60000, minutes),
     [applySleep],
   );
   const setSleepEndOfTrack = useCallback(
@@ -319,6 +464,7 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
     [favoritesSet],
   );
   const toggleFavorite = useCallback((trackId: string): void => {
+    if (!hydrated) return;
     setFavorites((prev) => {
       const nextFavorites = prev.includes(trackId)
         ? prev.filter((id) => id !== trackId)
@@ -326,7 +472,7 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
       saveFavorites(nextFavorites).catch(() => undefined);
       return nextFavorites;
     });
-  }, []);
+  }, [hydrated]);
 
   const lyricsOffset = useCallback(
     (trackId: string): number => lyricsOffsets[trackId]?.seconds ?? 0,
@@ -337,13 +483,15 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
       lyricsOffsets[trackId]?.source ?? null,
     [lyricsOffsets],
   );
-  const autoSyncTriedRef = useRef<Set<string>>(new Set());
+  // trackId -> duración confirmada con la que ya se revisó.
+  const autoSyncTriedRef = useRef<Map<string, number>>(new Map());
   const lyricsOffsetEntry = useCallback(
     (trackId: string): LyricsOffsetEntry | null => lyricsOffsets[trackId] ?? null,
     [lyricsOffsets],
   );
   // Ajuste manual: gana siempre sobre el automático.
   const setLyricsOffset = useCallback((trackId: string, seconds: number): void => {
+    if (!hydrated) return;
     setLyricsOffsets((prev) => {
       const nextOffsets = {
         ...prev,
@@ -357,12 +505,13 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
       saveLyricsOffsets(nextOffsets).catch(() => undefined);
       return nextOffsets;
     });
-  }, []);
+  }, [hydrated]);
   // Restablecer: borra la entrada (manual o auto) y dispara
   // una revisión automática nueva de esa canción. Así Arturo
   // puede soltar su ajuste manual y ver actuar la automática.
   const [autoSyncNonce, setAutoSyncNonce] = useState(0);
   const clearLyricsOffset = useCallback((trackId: string): void => {
+    if (!hydrated) return;
     autoSyncTriedRef.current.delete(trackId);
     setLyricsOffsets((prev) => {
       if (!(trackId in prev)) return prev;
@@ -372,7 +521,7 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
       return nextOffsets;
     });
     setAutoSyncNonce((n) => n + 1);
-  }, []);
+  }, [hydrated]);
 
   // Auto-sincronía: una vez por canción, en segundo plano, al
   // reproducirla con duración conocida. Solo aplica con
@@ -381,15 +530,36 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
   const offsetsRef = useRef<LyricsOffsets>({});
   useEffect(() => { offsetsRef.current = lyricsOffsets; }, [lyricsOffsets]);
   const currentId = current?.id;
-  const durationKnown = status.duration > 0 ? Math.round(status.duration) : 0;
+  // Auto-sincronía solo con duración CONFIRMADA de la pista
+  // actual: status.duration puede seguir siendo el de la pista
+  // anterior justo tras replace(). Se exige que la pista
+  // iniciada sea la actual, que ya cargó (isLoaded), que la
+  // posición quepa en esa duración y que o se vio el estado de
+  // carga posterior al arranque o pasaron 700 ms de ticks de la
+  // nueva fuente. Sin esto se comparaba contra la duración de
+  // otra canción. El efecto escucha el tick pero las guardas
+  // (manual/reciente/ya revisada con esta duración) lo dejan en
+  // no-op salvo la primera vez que la duración se confirma.
   useEffect(() => {
-    if (!current || !current.lyricsUri || durationKnown <= 0) return;
+    if (!current || !current.lyricsUri) return;
+    if (startedRef.current.id !== current.id) return;
+    if (!status.isLoaded) {
+      startedRef.current.sawUnloaded = true;
+      return;
+    }
+    if (status.duration <= 0 || status.currentTime > status.duration + 1) return;
+    const elapsedMs = Date.now() - startedRef.current.at;
+    if (!startedRef.current.sawUnloaded && elapsedMs < 700) return;
+    const durationKnown = Math.round(status.duration);
     const entry = offsetsRef.current[current.id];
     if (entry?.source === 'manual') return;
     if (entry && Date.now() - entry.checkedAt < AUTO_RECHECK_MS) return;
-    if (autoSyncTriedRef.current.has(current.id)) return;
-    autoSyncTriedRef.current.add(current.id);
-    let alive = true;
+    // Ya revisada con esta misma duración confirmada: no repetir.
+    // Si la duración confirmada cambia de verdad (>2 s), sí vale
+    // revisar otra vez porque la evidencia anterior era otra.
+    const triedWith = autoSyncTriedRef.current.get(current.id);
+    if (triedWith !== undefined && Math.abs(triedWith - durationKnown) <= 2) return;
+    autoSyncTriedRef.current.set(current.id, durationKnown);
     const track = current;
     readLyrics(track)
       .then(async (content) => {
@@ -399,7 +569,10 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
         return detectAutoOffset(track, lines, durationKnown);
       })
       .then((result) => {
-        if (!alive || !result || !result.conclusive) return;
+        if (!result || !result.conclusive) return;
+        // Si se restableció la sincronía mientras tanto, la
+        // revisión nueva manda y esta se descarta.
+        if (autoSyncTriedRef.current.get(track.id) !== durationKnown) return;
         const detected = result.offset;
         // Si el usuario ajustó a mano mientras tanto, eso gana.
         if (offsetsRef.current[track.id]?.source === 'manual') return;
@@ -419,10 +592,10 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
         });
       })
       .catch(() => undefined);
-    return () => { alive = false; };
-    // Solo al cambiar de canción o conocerse su duración.
+    // Solo al cambiar de canción, confirmarse su duración o
+    // restablecer la sincronía; el tick solo re-evalúa guardas.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentId, durationKnown, autoSyncNonce]);
+  }, [currentId, status.isLoaded, status.duration, status.currentTime, autoSyncNonce]);
 
   const queueJump = useCallback(
     (index: number): void => {
@@ -455,6 +628,14 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
       if (nextQueue.length === 0) {
         setCurrentIndex(-1);
         player.pause();
+        startedRef.current = { id: '', at: 0, sawUnloaded: false };
+        if (canUseBackgroundAudio) {
+          try {
+            player.clearLockScreenControls();
+          } catch {
+            // Sin controles que limpiar la app igual sigue.
+          }
+        }
         return;
       }
       if (index < currentIndex) {
@@ -572,11 +753,38 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
     next(true);
   }, [status.didJustFinish, current, next, player, applySleep]);
 
+  // status.error del reproductor (archivo dañado, permiso SAF
+  // perdido, formato no soportado): antes solo se veía si
+  // replace() lanzaba en JS y el resto quedaba en silencio.
+  // Ahora se muestra con reintentar/siguiente (PlayerScreen,
+  // MiniPlayer y karaoke). Se deriva del status: al volver a
+  // sonar, expo-audio limpia status.error y el aviso se va solo.
+  // Descartar guarda la clave pista+error para no re-mostrar el
+  // mismo aviso; reintentar la limpia por si vuelve a fallar.
+  const statusErrorKey =
+    current && status.error ? `${current.id}:${status.error}` : null;
+  const playerError =
+    manualPlayerError ??
+    (current && status.error && dismissedErrorKey !== statusErrorKey
+      ? `No se pudo reproducir «${current.title}». ${status.error}`
+      : null);
+
+  const retryCurrent = useCallback((): void => {
+    if (current) startTrack(current);
+  }, [current, startTrack]);
+  const dismissPlayerError = useCallback((): void => {
+    setManualPlayerError(null);
+    setDismissedErrorKey(statusErrorKey);
+  }, [statusErrorKey]);
+
   const togglePlay = useCallback((): void => {
     if (!current) return;
     if (statusRef.current.playing) player.pause();
+    // Con error activo, play() sobre la fuente rota no hace
+    // nada: reintentar es volver a cargar la pista.
+    else if (statusRef.current.error) startTrack(current);
     else player.play();
-  }, [current, player]);
+  }, [current, player, startTrack]);
   const nextManual = useCallback((): void => next(false), [next]);
   const seekTo = useCallback(
     (seconds: number): void => {
@@ -591,6 +799,7 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
   );
 
   const value = useMemo<AppState>(() => ({
+    hydrated,
     settings,
     updateSettings,
     baseUrl,
@@ -608,6 +817,8 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
     shuffle,
     repeat,
     playerError,
+    retryCurrent,
+    dismissPlayerError,
     playStats,
     favorites,
     isFavorite,
@@ -639,6 +850,7 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
     toggleShuffle,
     cycleRepeat,
   }), [
+    hydrated, retryCurrent, dismissPlayerError,
     settings, updateSettings, baseUrl, serverOnline, refreshServer,
     collections, totalTracks, withLyrics, folderError, scanning, rescan,
     queue, currentIndex, current, shuffle, repeat, playerError,
@@ -659,8 +871,9 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
         sleepMode === 'minutes' && sleepEndsAt !== null
           ? Math.max(0, Math.ceil((sleepEndsAt - sleepNow) / 1000))
           : null,
+      sleepMinutes,
     }),
-    [status.playing, status.currentTime, status.duration, sleepMode, sleepEndsAt, sleepNow],
+    [status.playing, status.currentTime, status.duration, sleepMode, sleepEndsAt, sleepNow, sleepMinutes],
   );
 
 

@@ -23,6 +23,12 @@ import { activeLineIndex } from '../services/lrc';
 import { Image } from 'expo-image';
 import { peekCoverUri, requestCover } from '../services/cover';
 
+// Magenta de relleno cuando encima va texto/icono blanco: el
+// acento #FF2E88 con blanco da 3.5:1 (falla AA para texto
+// normal); este tono da 4.9:1 y se sigue viendo magenta neón.
+// El acento como texto sobre fondo oscuro sí pasa (5.6:1).
+export const accentFill = '#D81B6A';
+
 const GRADIENTS: readonly (readonly [string, string])[] = [
   ['#FF2E88', '#7C3AED'],
   ['#22D3EE', '#2563EB'],
@@ -95,18 +101,31 @@ type FocusPressableProps = PressableProps & {
 };
 
 // Pressable con anillo cian al enfocar (control remoto en TV) y
-// escala 0.96 al presionar, como el diseño aprobado.
+// escala 0.96 al presionar, como el diseño aprobado. Rol botón y
+// estado disabled por defecto para TalkBack; quien necesite otro
+// rol (tab, adjustable) o estado selected lo pasa explícito.
+// El borde transparente base evita el salto de layout al enfocar
+// en botones que no declaraban borde.
 export const FocusPressable = memo(({
   style,
   children,
   onFocus,
   onBlur,
+  accessibilityRole = 'button',
+  accessibilityState,
+  disabled,
   ...rest
 }: FocusPressableProps): React.JSX.Element => {
   const [focused, setFocused] = useState(false);
   return (
     <Pressable
       {...rest}
+      disabled={disabled}
+      accessibilityRole={accessibilityRole}
+      accessibilityState={{
+        ...accessibilityState,
+        disabled: disabled ?? accessibilityState?.disabled,
+      }}
       onFocus={(e) => {
         setFocused(true);
         onFocus?.(e);
@@ -116,6 +135,7 @@ export const FocusPressable = memo(({
         onBlur?.(e);
       }}
       style={({ pressed }) => [
+        styles.pressableBase,
         style,
         focused && styles.focused,
         pressed && styles.pressed,
@@ -127,9 +147,64 @@ export const FocusPressable = memo(({
 });
 FocusPressable.displayName = 'FocusPressable';
 
+// Error de reproducción visible con salida: reintentar la misma
+// pista o saltar a la siguiente. Lo usan reproductor, mini y
+// karaoke para que el error nunca quede solo en silencio.
+export const PlayerErrorBanner = memo(({
+  error,
+  onRetry,
+  onNext,
+  onDismiss,
+  compact = false,
+}: {
+  error: string;
+  onRetry: () => void;
+  onNext: () => void;
+  onDismiss: () => void;
+  compact?: boolean;
+}): React.JSX.Element => (
+  <View
+    style={[styles.errorBanner, compact && styles.errorBannerCompact]}
+    accessibilityLiveRegion="polite"
+  >
+    <Ionicons name="alert-circle" size={20} color={colors.danger} />
+    <Text style={styles.errorText} numberOfLines={compact ? 2 : 3}>
+      {error}
+    </Text>
+    <FocusPressable
+      style={styles.errorBtn}
+      onPress={onRetry}
+      accessibilityLabel="Reintentar reproducir esta canción"
+      hasTVPreferredFocus={isTV && !compact}
+    >
+      <Ionicons name="refresh" size={17} color={colors.text} />
+      <Text style={styles.errorBtnText}>Reintentar</Text>
+    </FocusPressable>
+    <FocusPressable
+      style={styles.errorBtn}
+      onPress={onNext}
+      accessibilityLabel="Saltar a la siguiente canción"
+    >
+      <Ionicons name="play-skip-forward" size={17} color={colors.text} />
+      <Text style={styles.errorBtnText}>Siguiente</Text>
+    </FocusPressable>
+    <FocusPressable
+      style={styles.errorDismiss}
+      onPress={onDismiss}
+      accessibilityLabel="Descartar el aviso de error"
+    >
+      <Ionicons name="close" size={18} color={colors.muted} />
+    </FocusPressable>
+  </View>
+));
+PlayerErrorBanner.displayName = 'PlayerErrorBanner';
+
 // Línea de karaoke con barrido: el color magenta avanza de izquierda
-// a derecha según el tiempo hasta la siguiente línea, con una
-// transición suave de escala/opacidad al activarse.
+// a derecha según el tiempo hasta la siguiente línea. El recorte se
+// mueve solo con transform (translateX del clip y contra-translate
+// del texto para que los glifos no se desplacen), así corre en el
+// hilo nativo; antes animaba width en JS y con sombra de texto,
+// justo lo que tironea en la Mirati de 1 GB.
 const KaraokeLine = memo(({
   text,
   isActive,
@@ -176,7 +251,7 @@ const KaraokeLine = memo(({
         toValue: 1,
         duration: Math.max(120, (span - elapsed) * 1000),
         easing: Easing.linear,
-        useNativeDriver: false,
+        useNativeDriver: true,
       }).start();
     }
     // Solo al activarse o al pausar/reanudar: el barrido corre solo.
@@ -184,10 +259,9 @@ const KaraokeLine = memo(({
   }, [isActive, playing]);
 
   const scale = pop.interpolate({ inputRange: [0, 1], outputRange: [0.96, 1.04] });
-  const sweepWidth = sweep.interpolate({
-    inputRange: [0, 1],
-    outputRange: [0, Math.max(1, textWidth)],
-  });
+  const width = Math.max(1, textWidth);
+  const clipShift = sweep.interpolate({ inputRange: [0, 1], outputRange: [-width, 0] });
+  const textShift = sweep.interpolate({ inputRange: [0, 1], outputRange: [width, 0] });
 
   return (
     <Animated.View style={{ transform: [{ scale }], opacity: isActive ? 1 : 0.82 }}>
@@ -198,14 +272,16 @@ const KaraokeLine = memo(({
         >
           {text}
         </Text>
-        {isActive ? (
-          <Animated.View style={[styles.karaokeSweepClip, { width: sweepWidth }]}>
-            <Text
-              style={[styles.karaokeLine, styles.karaokeActive, { width: textWidth || undefined }]}
-              numberOfLines={undefined}
-            >
-              {text}
-            </Text>
+        {isActive && textWidth > 0 ? (
+          <Animated.View
+            style={[
+              styles.karaokeSweepClip,
+              { width, transform: [{ translateX: clipShift }] },
+            ]}
+          >
+            <Animated.View style={{ width, transform: [{ translateX: textShift }] }}>
+              <Text style={[styles.karaokeLine, styles.karaokeActive]}>{text}</Text>
+            </Animated.View>
           </Animated.View>
         ) : null}
       </View>
@@ -243,11 +319,18 @@ const LyricRow = memo(({
   onShareLine,
   onLayoutY,
 }: LyricRowProps): React.JSX.Element => (
+  // En TV la letra no es enfocable línea a línea: con el control
+  // remoto sería una parada por línea para llegar a los controles.
+  // En celular sí: tocar salta a la línea y mantener comparte.
   <Pressable
-    onPress={onSeekLine ? () => onSeekLine(line.time) : undefined}
-    onLongPress={onShareLine ? () => onShareLine(line.text) : undefined}
+    onPress={!isTV && onSeekLine ? () => onSeekLine(line.time) : undefined}
+    onLongPress={!isTV && onShareLine ? () => onShareLine(line.text) : undefined}
     onLayout={(e) => onLayoutY(line.time, e.nativeEvent.layout.y)}
     style={styles.lyricRow}
+    focusable={!isTV}
+    accessible={!isTV}
+    accessibilityRole="button"
+    accessibilityState={{ selected: isActive }}
     accessibilityLabel={`Ir a: ${line.text}. Mantén presionado para compartir esta línea`}
   >
     {karaoke ? (
@@ -276,6 +359,9 @@ const LyricRow = memo(({
           <Pressable
             onPress={() => onShareLine(line.text)}
             style={styles.shareBtn}
+            focusable={!isTV}
+            accessible={!isTV}
+            accessibilityRole="button"
             accessibilityLabel="Compartir esta línea de letra"
           >
             <Ionicons name="share-outline" size={18} color={colors.cyan} />
@@ -290,7 +376,9 @@ LyricRow.displayName = 'LyricRow';
 // Letra completa con ScrollView y filas mapeadas (~50-100 lineas):
 // sin VirtualizedList anidada dentro del ScrollView del reproductor
 // (era el Console Error de la captura) y con scroll programatico
-// por offsets medidos en onLayout.
+// por offsets medidos en onLayout. Los callbacks deben venir
+// estables (useCallback) para que el tick solo re-renderice la
+// línea activa y no las ~80 filas.
 export const LyricsView = ({
   lines,
   currentTime,
@@ -341,6 +429,7 @@ export const LyricsView = ({
       ref={scrollRef}
       showsVerticalScrollIndicator={false}
       nestedScrollEnabled
+      focusable={!isTV}
       onLayout={(e) => { viewportRef.current = e.nativeEvent.layout.height; }}
       contentContainerStyle={styles.lyricsContent}
     >
@@ -413,18 +502,62 @@ export const LyricsPreview = ({
 
 const styles = StyleSheet.create({
   cover: { alignItems: 'center', justifyContent: 'center' },
+  pressableBase: { borderWidth: 2, borderColor: 'transparent' },
   focused: {
     borderColor: colors.cyan,
     borderWidth: 2,
   },
   pressed: { transform: [{ scale: 0.96 }], opacity: 0.9 },
+  errorBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: 8,
+    backgroundColor: 'rgba(60,12,20,0.88)',
+    borderColor: colors.danger,
+    borderWidth: 1,
+    borderRadius: sizes.cardRadius,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    marginTop: 12,
+  },
+  errorBannerCompact: { marginHorizontal: 12, marginTop: 8 },
+  errorText: { color: colors.text, fontSize: sizes.smallFont, flex: 1, minWidth: 140 },
+  errorBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+    minHeight: sizes.touchMin,
+    paddingHorizontal: 14,
+    borderRadius: 999,
+    backgroundColor: colors.surfaceHigh,
+  },
+  errorBtnText: { color: colors.text, fontWeight: '800', fontSize: sizes.smallFont },
+  errorDismiss: {
+    width: sizes.touchMin,
+    height: sizes.touchMin,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderRadius: 999,
+  },
   noLyrics: { flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24 },
   noLyricsText: { color: colors.muted, fontSize: sizes.bodyFont },
   lyricsContent: { paddingVertical: isTV ? 120 : 80, paddingHorizontal: 20 },
-  lyricRow: { paddingVertical: isTV ? 10 : 7 },
+  lyricRow: {
+    paddingVertical: isTV ? 10 : 7,
+    minHeight: sizes.touchMin,
+    justifyContent: 'center',
+  },
   lyricLineWrap: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8 },
   lyricLineFlex: { flexShrink: 1 },
-  shareBtn: { padding: 8, borderRadius: 18 },
+  shareBtn: {
+    width: sizes.touchMin,
+    height: sizes.touchMin,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderRadius: 22,
+  },
   lyricLine: {
     color: colors.muted,
     fontSize: isTV ? 24 : 18,
@@ -445,26 +578,34 @@ const styles = StyleSheet.create({
     textAlign: 'center',
     lineHeight: sizes.karaokeFont * 1.25,
   },
-  lyricActive: { color: colors.accent, fontSize: isTV ? 30 : 22 },
+  // Activa no solo por color: más grande y más pesada que el resto.
+  lyricActive: { color: colors.accent, fontSize: isTV ? 30 : 22, fontWeight: '900' },
   karaokeActive: {
     color: colors.accent,
-    textShadowColor: colors.accent,
-    textShadowRadius: 18,
-    textShadowOffset: { width: 0, height: 0 },
+    fontWeight: '900',
+    // Sombra solo en celular: en TV cuesta GPU por línea y no aporta.
+    ...(isTV
+      ? {}
+      : {
+          textShadowColor: colors.accent,
+          textShadowRadius: 18,
+          textShadowOffset: { width: 0, height: 0 },
+        }),
   },
   lyricNext: { color: '#D1D5DB' },
   previewCard: {
     backgroundColor: 'rgba(20,20,31,0.72)',
     borderColor: colors.border,
-    borderWidth: 1,
+    borderWidth: 2,
     borderRadius: sizes.cardRadius,
     paddingHorizontal: 16,
     paddingVertical: 12,
+    minHeight: sizes.touchMin,
     gap: 3,
   },
   previewHead: { flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 4 },
   previewTitle: { color: colors.text, fontWeight: '800', fontSize: sizes.smallFont, flex: 1 },
-  previewActive: { color: colors.accent, fontSize: isTV ? 21 : 17, fontWeight: '800' },
+  previewActive: { color: colors.accent, fontSize: isTV ? 21 : 17, fontWeight: '900' },
   previewSide: { color: colors.muted, fontSize: isTV ? 18 : 15, fontWeight: '600' },
   previewNext: { color: '#D1D5DB', fontSize: isTV ? 18 : 15, fontWeight: '600' },
   previewEmpty: { color: colors.muted, fontSize: sizes.bodyFont },

@@ -32,8 +32,24 @@ export type JobTrack = {
   status: JobTrackStatus | string;
   source: 'official' | 'reupload' | 'unknown' | string;
   lyrics: boolean;
+  // Ruta relativa dentro del job: "Carpeta/Artista - Título.opus" en
+  // playlist/álbum, plana en track suelto.
   file: string | null;
   reason: string | null;
+  // Portada de Spotify (https) si el servidor la conoce.
+  coverUrl?: string | null;
+  // % real cuando se conoce: 0 en espera, 100 lista, null
+  // indeterminado mientras descarga (sin % honesto por pista).
+  progress?: number | null;
+};
+
+export type JobCollection = {
+  // Nombre original de la playlist/álbum, para mostrar.
+  name: string;
+  // Nombre de carpeta saneado: la subcarpeta real en el job y el
+  // nombre que se crea en la biblioteca al importar.
+  folder: string;
+  kind: 'playlist' | 'album' | 'track' | string;
 };
 
 export type JobSummary = {
@@ -53,6 +69,7 @@ export type JobDetail = {
   tracks: JobTrack[];
   summary: JobSummary | null;
   error: string | null;
+  collection?: JobCollection | null;
 };
 
 export type Settings = {

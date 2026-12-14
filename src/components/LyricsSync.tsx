@@ -10,7 +10,7 @@ import type { LyricLine } from '../types';
 import { useApp, useProgress } from '../state/AppProvider';
 import { activeLineIndex } from '../services/lrc';
 import { formatOffset } from '../services/lyricsOffset';
-import { FocusPressable } from './ui';
+import { accentFill, FocusPressable } from './ui';
 
 export const LyricsSyncControl = ({
   lines,
@@ -106,11 +106,13 @@ const styles = StyleSheet.create({
     paddingVertical: 12,
     gap: 8,
   },
-  head: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  head: { flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' },
   title: { color: colors.text, fontWeight: '800', fontSize: sizes.smallFont, flex: 1 },
   offset: { color: colors.cyan, fontWeight: '900', fontSize: sizes.bodyFont },
   resetBtn: {
-    paddingHorizontal: 10,
+    minHeight: sizes.touchMin,
+    justifyContent: 'center',
+    paddingHorizontal: 12,
     paddingVertical: 5,
     borderRadius: 999,
     backgroundColor: colors.surfaceHigh,
@@ -123,6 +125,8 @@ const styles = StyleSheet.create({
   btn: {
     flex: 1,
     alignItems: 'center',
+    justifyContent: 'center',
+    minHeight: sizes.touchMin,
     paddingVertical: 9,
     borderRadius: 999,
     backgroundColor: colors.surfaceHigh,
@@ -135,10 +139,12 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     gap: 7,
+    minHeight: 48,
     paddingVertical: 11,
     paddingHorizontal: 12,
     borderRadius: 999,
-    backgroundColor: colors.accent,
+    // Blanco sobre accentFill pasa AA; sobre colors.accent no.
+    backgroundColor: accentFill,
     borderWidth: 2,
     borderColor: 'transparent',
   },

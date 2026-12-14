@@ -5,7 +5,13 @@
         "backgroundColor": "#0A0A12",
         "foregroundImage": "./assets/images/adaptive-icon.png"
       },
-      "package": "com.medina0121.splay"
+      "package": "com.medina0121.splay",
+      "permissions": [
+        "android.permission.FOREGROUND_SERVICE",
+        "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK",
+        "android.permission.POST_NOTIFICATIONS",
+        "android.permission.MODIFY_AUDIO_SETTINGS"
+      ]
     },
     "icon": "./assets/images/icon.png",
     "name": "S!Play",
@@ -50,6 +56,13 @@
     "scheme": "splay",
     "slug": "splay",
     "userInterfaceStyle": "dark",
-    "version": "0.1.0"
+    "version": "0.1.0",
+    "ios": {
+      "infoPlist": {
+        "UIBackgroundModes": [
+          "audio"
+        ]
+      }
+    }
   }
 }

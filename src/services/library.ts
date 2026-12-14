@@ -39,7 +39,8 @@ export const parseFileName = (fileName: string): { artist: string; title: string
 
 // Nombre visible desde una URI SAF: último segmento decodificado.
 const nameFromUri = (uri: string): string => {
-  const decoded = decodeURIComponent(uri);
+  let decoded = uri;
+  try { decoded = decodeURIComponent(uri); } catch { /* nombre con % suelto: se usa tal cual */ }
   const tail = decoded.split('/').filter(Boolean).pop() ?? decoded;
   // Las URIs de documento traen "primary:Music/Spotify/Banda/x.opus".
   return tail.includes(':') ? (tail.split(':').pop() ?? tail) : tail;

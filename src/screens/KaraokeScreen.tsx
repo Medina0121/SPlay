@@ -1,29 +1,166 @@
 // Karaoke sing-along: letra enorme sincronizada con la canción.
 // Sin separación de voz (Fase 3, en servidor) ni Cast (Fase 2).
+// El tick de progreso vive en subcomponentes (barra, letra y
+// controles): la pantalla y la lista de elección no se
+// re-renderizan mientras suena la música.
 
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { memo, useCallback, useEffect, useMemo, useState } from 'react';
 import { FlatList, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { colors, isTV, pct, sizes } from '../theme';
-import { useApp, useProgress } from '../state/AppProvider';
+import type { LyricLine, Track } from '../types';
+import { useApp, useBackHandler, useProgress } from '../state/AppProvider';
 import { useLyrics } from '../state/useLyrics';
-import { Cover, FocusPressable, LyricsView } from '../components/ui';
+import {
+  accentFill,
+  Cover,
+  FocusPressable,
+  LyricsView,
+  PlayerErrorBanner,
+} from '../components/ui';
 import { LyricsSyncControl } from '../components/LyricsSync';
 import { getCoverPalette } from '../services/palette';
 import { LinearGradient } from 'expo-linear-gradient';
 import { activeLineIndex } from '../services/lrc';
 import { shareLyricLine } from '../services/share';
 
+const StageProgress = memo((): React.JSX.Element => {
+  const { currentTime, duration } = useProgress();
+  const progress = duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0;
+  return (
+    <View style={styles.progressTrack}>
+      <View style={[styles.progressFill, { width: pct(progress) }]} />
+    </View>
+  );
+});
+StageProgress.displayName = 'StageProgress';
+
+const StageLyrics = memo(({
+  lines,
+  offset,
+  onSeekLine,
+  onShareLine,
+}: {
+  lines: LyricLine[];
+  offset: number;
+  onSeekLine: (seconds: number) => void;
+  onShareLine: (text: string) => void;
+}): React.JSX.Element => {
+  const { currentTime, duration, playing } = useProgress();
+  return (
+    <LyricsView
+      lines={lines}
+      currentTime={currentTime + offset}
+      duration={duration}
+      playing={playing}
+      karaoke
+      onSeekLine={onSeekLine}
+      onShareLine={onShareLine}
+    />
+  );
+});
+StageLyrics.displayName = 'StageLyrics';
+
+const StageControls = memo(({
+  lines,
+  offset,
+  current,
+  party,
+  syncOpen,
+  active,
+  onToggleParty,
+  onToggleSync,
+  onExit,
+  onChooseOther,
+}: {
+  lines: LyricLine[];
+  offset: number;
+  current: Track;
+  party: boolean;
+  syncOpen: boolean;
+  active: boolean;
+  onToggleParty: () => void;
+  onToggleSync: () => void;
+  onExit: () => void;
+  onChooseOther: () => void;
+}): React.JSX.Element => {
+  const app = useApp();
+  const { currentTime, playing } = useProgress();
+  const activeLine = lines[activeLineIndex(lines, currentTime + offset)];
+  const shareActiveLine = useCallback((): void => {
+    if (activeLine) shareLyricLine(activeLine.text, current).catch(() => undefined);
+  }, [activeLine, current]);
+  return (
+    <View style={styles.controls}>
+      <FocusPressable
+        style={styles.playBtn}
+        onPress={app.togglePlay}
+        hasTVPreferredFocus={isTV}
+        accessibilityLabel={playing ? 'Pausar' : 'Reproducir'}
+        accessibilityState={{ selected: playing }}
+      >
+        <Ionicons name={playing ? 'pause' : 'play'} size={34} color={colors.text} />
+      </FocusPressable>
+      <FocusPressable
+        style={[styles.exitBtn, party && styles.exitBtnActive]}
+        onPress={onToggleParty}
+        accessibilityLabel={party ? 'Salir del modo fiesta' : 'Activar modo fiesta'}
+        accessibilityState={{ selected: party }}
+      >
+        <Ionicons
+          name={party ? 'sparkles' : 'sparkles-outline'}
+          size={19}
+          color={party ? colors.cyan : colors.text}
+        />
+        <Text style={[styles.exitText, party && styles.exitTextActive]}>Fiesta</Text>
+      </FocusPressable>
+      {activeLine ? (
+        <FocusPressable
+          style={styles.exitBtn}
+          onPress={shareActiveLine}
+          accessibilityLabel="Compartir la línea actual"
+        >
+          <Ionicons name="share-outline" size={19} color={colors.text} />
+          <Text style={styles.exitText}>Compartir</Text>
+        </FocusPressable>
+      ) : null}
+      <FocusPressable
+        style={[styles.exitBtn, offset !== 0 && styles.exitBtnActive]}
+        onPress={onToggleSync}
+        accessibilityLabel="Ajustar sincronía de la letra"
+        accessibilityState={{ expanded: syncOpen, selected: offset !== 0 }}
+      >
+        <Ionicons name="timer-outline" size={19} color={offset !== 0 ? colors.cyan : colors.text} />
+        <Text style={[styles.exitText, offset !== 0 && styles.exitTextActive]}>
+          {offset !== 0 ? `${offset > 0 ? '+' : '−'}${Math.abs(offset).toFixed(1)} s` : 'Sincronía'}
+        </Text>
+      </FocusPressable>
+      <FocusPressable
+        style={styles.exitBtn}
+        onPress={active ? onExit : onChooseOther}
+        accessibilityLabel={active ? 'Salir del karaoke' : 'Elegir otra canción'}
+      >
+        <Ionicons name="close" size={20} color={colors.text} />
+        <Text style={styles.exitText}>{active ? 'Salir' : 'Elegir otra'}</Text>
+      </FocusPressable>
+    </View>
+  );
+});
+StageControls.displayName = 'StageControls';
+
 export const KaraokeScreen = ({
   active,
   onExit,
+  visible = true,
 }: {
   // true cuando se abrió como pantalla completa desde el reproductor.
   active: boolean;
   onExit: () => void;
+  // false cuando queda montada oculta tras un overlay: su atrás
+  // no debe interceptar el del reproductor.
+  visible?: boolean;
 }): React.JSX.Element => {
   const app = useApp();
-  const progressState = useProgress();
   const [choosing, setChoosing] = useState(false);
   // Modo fiesta: en TV entra solo; en celular se activa con botón.
   const [party, setParty] = useState(isTV);
@@ -38,13 +175,30 @@ export const KaraokeScreen = ({
     () => app.collections.flatMap((c) => c.tracks).filter((t) => t.lyricsUri),
     [app.collections],
   );
-  const progress =
-    progressState.duration > 0 ? Math.min(100, (progressState.currentTime / progressState.duration) * 100) : 0;
-  const currentId = app.current?.id;
+  const current = app.current;
+  const currentId = current?.id;
+  const offset = current ? app.lyricsOffset(current.id) : 0;
+  const { seekTo } = app;
+  // Callbacks estables: el tick no re-renderiza todas las líneas.
+  const seekLine = useCallback(
+    (lineTime: number): void => seekTo(lineTime - offset),
+    [seekTo, offset],
+  );
+  const shareLine = useCallback(
+    (text: string): void => {
+      if (current) shareLyricLine(text, current).catch(() => undefined);
+    },
+    [current],
+  );
+  const toggleParty = useCallback((): void => setParty((v) => !v), []);
+  const toggleSync = useCallback((): void => setSyncOpen((v) => !v), []);
+  const chooseOther = useCallback((): void => setChoosing(true), []);
+  const onNext = useCallback((): void => app.next(), [app]);
+
   useEffect(() => {
     let alive = true;
-    if (app.current) {
-      getCoverPalette(app.current).then((found) => {
+    if (current) {
+      getCoverPalette(current).then((found) => {
         if (alive) setPalette(found.colors);
       }).catch(() => undefined);
     }
@@ -53,17 +207,32 @@ export const KaraokeScreen = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentId]);
 
+  const canReturnToStage = Boolean(current && lines.length > 0);
+  // Atrás por capas: sincronía > elección de canción > salir
+  // (pantalla completa o pestaña, lo resuelve App.tsx).
+  useBackHandler(() => {
+    if (syncOpen) {
+      setSyncOpen(false);
+      return true;
+    }
+    if (choosing && canReturnToStage) {
+      setChoosing(false);
+      return true;
+    }
+    return false;
+  }, visible);
+
   // Sin canción con letra en reproducción: elegir una para cantar.
-  if (choosing || !app.current || lines.length === 0) {
+  if (choosing || !current || lines.length === 0) {
     return (
       <View style={styles.root}>
         <Text style={styles.title}>Karaoke</Text>
         <Text style={styles.subtitle}>
           Elige una canción con letra sincronizada y canta encima.
         </Text>
-        {app.current && lines.length === 0 ? (
+        {current && lines.length === 0 ? (
           <Text style={styles.warn}>
-            «{app.current.title}» no tiene letra sincronizada.
+            «{current.title}» no tiene letra sincronizada.
           </Text>
         ) : null}
         <FlatList
@@ -83,6 +252,9 @@ export const KaraokeScreen = ({
             <FocusPressable
               style={styles.row}
               onPress={() => { setChoosing(false); app.playTrack(withLyrics, index); }}
+              hasTVPreferredFocus={isTV && index === 0}
+              accessibilityLabel={`Cantar ${item.title}, ${item.artist}`}
+              accessibilityState={{ selected: item.id === currentId }}
             >
               <Cover track={item} size={isTV ? 60 : 50} />
               <View style={styles.rowMeta}>
@@ -101,9 +273,6 @@ export const KaraokeScreen = ({
     );
   }
 
-  const offset = app.lyricsOffset(app.current.id);
-  const lyricsTime = progressState.currentTime + offset;
-  const activeLine = lines[activeLineIndex(lines, lyricsTime)];
   const nextTrack = app.nextInQueue;
 
   return (
@@ -122,18 +291,16 @@ export const KaraokeScreen = ({
         style={[StyleSheet.absoluteFill, { opacity: 0.55 }]}
         pointerEvents="none"
       />
-      <View style={styles.progressTrack}>
-        <View style={[styles.progressFill, { width: pct(progress) }]} />
-      </View>
+      <StageProgress />
       {party ? (
         <View style={isTV ? styles.partyRow : styles.partyColumn}>
           <View style={styles.partyMeta}>
-            <Cover track={app.current} size={isTV ? 300 : 150} />
+            <Cover track={current} size={isTV ? 300 : 150} />
             <Text style={styles.partyTitle} numberOfLines={2}>
-              {app.current.title}
+              {current.title}
             </Text>
             <Text style={styles.partyArtist} numberOfLines={1}>
-              {app.current.artist}
+              {current.artist}
             </Text>
             {nextTrack ? (
               <View style={styles.nextBox}>
@@ -155,87 +322,54 @@ export const KaraokeScreen = ({
             )}
           </View>
           <View style={styles.partyLyrics}>
-            <LyricsView
+            <StageLyrics
               lines={lines}
-              currentTime={lyricsTime}
-              duration={progressState.duration}
-              playing={progressState.playing}
-              karaoke
-              onSeekLine={(lineTime) => app.seekTo(lineTime - offset)}
-              onShareLine={(text) =>
-                app.current && shareLyricLine(text, app.current).catch(() => undefined)
-              }
+              offset={offset}
+              onSeekLine={seekLine}
+              onShareLine={shareLine}
             />
           </View>
         </View>
       ) : (
         <>
           <Text style={styles.nowPlaying} numberOfLines={1}>
-            {app.current.title} — {app.current.artist}
+            {current.title} — {current.artist}
           </Text>
           <View style={styles.lyricsBox}>
-            <LyricsView
+            <StageLyrics
               lines={lines}
-              currentTime={lyricsTime}
-              duration={progressState.duration}
-              playing={progressState.playing}
-              karaoke
-              onSeekLine={(lineTime) => app.seekTo(lineTime - offset)}
-              onShareLine={(text) =>
-                app.current && shareLyricLine(text, app.current).catch(() => undefined)
-              }
+              offset={offset}
+              onSeekLine={seekLine}
+              onShareLine={shareLine}
             />
           </View>
         </>
       )}
+      {active && app.playerError ? (
+        <PlayerErrorBanner
+          error={app.playerError}
+          onRetry={app.retryCurrent}
+          onNext={onNext}
+          onDismiss={app.dismissPlayerError}
+        />
+      ) : null}
       {syncOpen ? (
         <View style={styles.syncWrap}>
           <LyricsSyncControl lines={lines} />
         </View>
       ) : null}
-      <View style={styles.controls}>
-        <FocusPressable
-          style={styles.playBtn}
-          onPress={app.togglePlay}
-          accessibilityLabel={progressState.playing ? 'Pausar' : 'Reproducir'}
-        >
-          <Ionicons name={progressState.playing ? 'pause' : 'play'} size={34} color={colors.text} />
-        </FocusPressable>
-        <FocusPressable
-          style={styles.exitBtn}
-          onPress={() => setParty((v) => !v)}
-          accessibilityLabel={party ? 'Salir del modo fiesta' : 'Activar modo fiesta'}
-        >
-          <Ionicons name="sparkles" size={19} color={party ? colors.cyan : colors.text} />
-          <Text style={styles.exitText}>Fiesta</Text>
-        </FocusPressable>
-        {activeLine ? (
-          <FocusPressable
-            style={styles.exitBtn}
-            onPress={() =>
-              app.current && shareLyricLine(activeLine.text, app.current).catch(() => undefined)
-            }
-            accessibilityLabel="Compartir la línea actual"
-          >
-            <Ionicons name="share-outline" size={19} color={colors.text} />
-            <Text style={styles.exitText}>Compartir</Text>
-          </FocusPressable>
-        ) : null}
-        <FocusPressable
-          style={styles.exitBtn}
-          onPress={() => setSyncOpen((v) => !v)}
-          accessibilityLabel="Ajustar sincronía de la letra"
-        >
-          <Ionicons name="timer-outline" size={19} color={offset !== 0 ? colors.cyan : colors.text} />
-          <Text style={styles.exitText}>
-            {offset !== 0 ? `${offset > 0 ? '+' : '−'}${Math.abs(offset).toFixed(1)} s` : 'Sincronía'}
-          </Text>
-        </FocusPressable>
-        <FocusPressable style={styles.exitBtn} onPress={active ? onExit : () => setChoosing(true)}>
-          <Ionicons name="close" size={20} color={colors.text} />
-          <Text style={styles.exitText}>{active ? 'Salir' : 'Elegir otra'}</Text>
-        </FocusPressable>
-      </View>
+      <StageControls
+        lines={lines}
+        offset={offset}
+        current={current}
+        party={party}
+        syncOpen={syncOpen}
+        active={active}
+        onToggleParty={toggleParty}
+        onToggleSync={toggleSync}
+        onExit={onExit}
+        onChooseOther={chooseOther}
+      />
     </View>
   );
 };
@@ -251,9 +385,8 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 12,
     padding: 8,
+    minHeight: sizes.touchMin,
     borderRadius: sizes.cardRadius,
-    borderWidth: 2,
-    borderColor: 'transparent',
   },
   rowMeta: { flex: 1 },
   rowTitle: { color: colors.text, fontSize: sizes.bodyFont, fontWeight: '700' },
@@ -296,22 +429,23 @@ const styles = StyleSheet.create({
     width: isTV ? 84 : 70,
     height: isTV ? 84 : 70,
     borderRadius: 999,
-    backgroundColor: colors.accent,
+    // Blanco sobre accentFill pasa AA (4.9:1); sobre el acento no.
+    backgroundColor: accentFill,
     alignItems: 'center',
     justifyContent: 'center',
-    borderWidth: 2,
-    borderColor: 'transparent',
   },
   exitBtn: {
     flexDirection: 'row',
     alignItems: 'center',
+    justifyContent: 'center',
     gap: 6,
+    minHeight: 48,
     paddingHorizontal: 18,
     paddingVertical: 12,
     borderRadius: 999,
     backgroundColor: colors.surface,
-    borderWidth: 2,
-    borderColor: 'transparent',
   },
+  exitBtnActive: { borderColor: colors.cyan },
   exitText: { color: colors.text, fontWeight: '800', fontSize: sizes.bodyFont },
+  exitTextActive: { fontWeight: '900', textDecorationLine: 'underline' },
 });
