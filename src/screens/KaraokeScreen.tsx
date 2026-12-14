@@ -228,7 +228,7 @@ export const KaraokeScreen = ({
       <View style={styles.root}>
         <Text style={styles.title}>Karaoke</Text>
         <Text style={styles.subtitle}>
-          Elige una canción con letra sincronizada y canta encima.
+          Canciones con letra sincronizada.
         </Text>
         {current && lines.length === 0 ? (
           <Text style={styles.warn}>
@@ -245,7 +245,7 @@ export const KaraokeScreen = ({
           contentContainerStyle={styles.list}
           ListEmptyComponent={
             <Text style={styles.subtitle}>
-              Aún no hay canciones con letra en tu biblioteca.
+              Sin canciones con letra en la biblioteca.
             </Text>
           }
           renderItem={({ item, index }) => (
@@ -253,7 +253,7 @@ export const KaraokeScreen = ({
               style={styles.row}
               onPress={() => { setChoosing(false); app.playTrack(withLyrics, index); }}
               hasTVPreferredFocus={isTV && index === 0}
-              accessibilityLabel={`Cantar ${item.title}, ${item.artist}`}
+              accessibilityLabel={`Reproducir ${item.title}, ${item.artist}, en karaoke`}
               accessibilityState={{ selected: item.id === currentId }}
             >
               <Cover track={item} size={isTV ? 60 : 50} />

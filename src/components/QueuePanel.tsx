@@ -52,7 +52,7 @@ const QueueRow = memo(({
         accessibilityLabel={
           `Saltar a ${item.title}, ${item.artist}` +
           (isCurrent ? '. Sonando ahora' : '') +
-          (isTV ? '. Mantén presionado para editar esta fila' : '')
+          (isTV ? '. OK prolongado: editar la fila' : '')
         }
         accessibilityState={{ selected: isCurrent }}
       >
@@ -149,10 +149,10 @@ export const QueuePanel = ({
             <View style={styles.headMeta}>
               <Text style={styles.title}>Cola</Text>
               <Text style={styles.subtitle}>
-                {app.queue.length} canciones
+                {app.queue.length} {app.queue.length === 1 ? 'canción' : 'canciones'}
                 {app.shuffle ? ' · aleatorio activado' : ''}
                 {app.repeat !== 'off' ? ` · repetir ${app.repeat === 'one' ? 'una' : 'todo'}` : ''}
-                {isTV ? ' · mantén OK en una fila para editarla' : ''}
+                {isTV ? ' · OK prolongado en una fila abre su edición' : ''}
               </Text>
             </View>
             <FocusPressable
@@ -175,7 +175,7 @@ export const QueuePanel = ({
             contentContainerStyle={styles.list}
             ListEmptyComponent={
               <Text style={styles.empty}>
-                La cola está vacía. Pon una canción o agrégala desde la biblioteca.
+                Cola vacía. Las canciones se agregan desde la biblioteca.
               </Text>
             }
             renderItem={({ item, index }) => (

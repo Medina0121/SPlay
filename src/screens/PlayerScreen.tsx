@@ -567,14 +567,14 @@ export const PlayerScreen = ({
           <FocusPressable
             style={styles.smallBtn}
             onPress={openQueue}
-            accessibilityLabel="Ver y editar la cola"
+            accessibilityLabel="Abrir la cola"
             accessibilityState={{ expanded: queueOpen }}
           >
             <Ionicons name="list" size={16} color={colors.cyan} />
             <Text style={styles.smallBtnText}>Cola ({app.queue.length})</Text>
           </FocusPressable>
           <SleepButton open={sleepOpen} onToggle={toggleSleep} />
-          <FocusPressable style={styles.smallBtn} onPress={onKaraoke} accessibilityLabel="Cantar en karaoke">
+          <FocusPressable style={styles.smallBtn} onPress={onKaraoke} accessibilityLabel="Abrir karaoke">
             <Ionicons name="mic" size={15} color={colors.accent} />
             <Text style={styles.smallBtnText}>Karaoke</Text>
           </FocusPressable>

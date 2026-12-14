@@ -173,7 +173,6 @@ const Shell = (): React.JSX.Element => {
           color={active ? colors.text : colors.muted}
         />
         <Text style={[styles.tabLabel, active && styles.tabLabelActive]}>{item.label}</Text>
-        {active ? <View style={styles.tabDot} /> : null}
       </FocusPressable>
     );
   };
@@ -301,14 +300,8 @@ const styles = StyleSheet.create({
   tabActive: { backgroundColor: accentFill },
   // Etiqueta legible: en TV nunca por debajo de 17dp.
   tabLabel: { color: colors.muted, fontSize: isTV ? 17 : 12, fontWeight: '700' },
-  // Activa no solo por color: peso, subrayado y punto.
-  tabLabelActive: { color: colors.text, fontWeight: '900', textDecorationLine: 'underline' },
-  tabDot: {
-    position: 'absolute',
-    width: 6,
-    height: 6,
-    borderRadius: 3,
-    backgroundColor: colors.text,
-    ...(isTV ? { right: 14, top: '50%' as const } : { bottom: 4, left: '50%' as const, marginLeft: -3 }),
-  },
+  // Activa clara sin adornos: fondo magenta (tabActive), icono y
+  // etiqueta blancos y peso 900 frente al 700 atenuado del resto.
+  // Sin bolita ni subrayado: en la píldora se leían como ruido.
+  tabLabelActive: { color: colors.text, fontWeight: '900' },
 });

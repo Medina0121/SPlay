@@ -9,13 +9,17 @@
 // carpeta de música SAF (o Descargas si no hay carpeta elegida).
 // Al terminar importa audio + .lrc sin sobrescribir nada.
 //
-// Progreso (bloque D): lista tipo Play Store con portada o inicial,
-// estado por pista (esperando/descargando/lista/error), % cuando el
+// Progreso (bloque D): tarjeta por pista tipo Play Store con portada
+// o inicial, estado (esperando/descargando/lista/error), % cuando el
 // servidor lo conoce (0/100; descargando es indeterminado, sin %
-// inventado) y resumen n/total. Al terminar el job se cierran SSE y
+// inventado) y resumen n/total. Nada de logs crudos ni jerga en la
+// UI: las líneas del servidor se ignoran y los errores se traducen
+// a lenguaje humano con acción. Al terminar el job se cierran SSE y
 // polling; el job corre en spo-server, así que salir de la pantalla
 // no lo cancela (sin wake locks: si Android duerme Termux, el job
-// espera a que el proceso despierte).
+// espera a que el proceso despierte). Fuera de la pantalla, el
+// progreso se ve en una notificación Android (services/notifications,
+// con sus límites Expo Go vs APK documentados ahí).
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { FlatList, Image, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
@@ -36,6 +40,12 @@ import {
   type ImportResult,
 } from '../services/spoApi';
 import { DOWNLOADS_COLLECTION, ROOT_COLLECTION } from '../services/library';
+import {
+  clearDownloadNotification,
+  finishDownloadNotification,
+  showDownloadProgress,
+  startDownloadNotification,
+} from '../services/notifications';
 import { FocusPressable } from '../components/ui';
 
 const TERMINAL = new Set(['done', 'failed', 'error']);
@@ -55,6 +65,28 @@ const statusLabel = (track: JobTrack): { text: string; color: string } => {
   }
 };
 
+// El servidor manda el motivo técnico en track.reason: jamás se
+// muestra tal cual. Se clasifica por palabras clave y se traduce a
+// qué pasó + qué puede hacer Arturo, sin nombres de herramientas.
+const humanTrackReason = (track: JobTrack): string | null => {
+  if (track.status === 'skipped') return 'Ya la tenías o no hacía falta bajarla.';
+  if (track.status !== 'failed') return null;
+  const reason = (track.reason ?? '').toLowerCase();
+  if (/not found|no result|sin resultado|no se encontr|unavailable|no disponible/.test(reason)) {
+    return 'No se encontró una versión confiable. Prueba descargarla por separado.';
+  }
+  if (/duration|duraci|mismatch|version|versión|wrong|incorrect/.test(reason)) {
+    return 'La versión encontrada no coincidía con la original. Prueba descargarla por separado.';
+  }
+  if (/timeout|timed out|network|connection|conexi|403|429|bot|sign in|cookie|rate/.test(reason)) {
+    return 'Hubo un problema de conexión al bajarla. Vuelve a intentarlo en unos minutos.';
+  }
+  if (/lyric|letra/.test(reason)) {
+    return 'No se pudo conseguir completa con su letra. Vuelve a intentarlo.';
+  }
+  return 'No se pudo descargar. Vuelve a intentarlo; si sigue fallando, prueba esa canción por separado.';
+};
+
 type DestOption = { key: string; label: string; destination: ImportDestination };
 
 export const DownloadsScreen = (): React.JSX.Element => {
@@ -62,14 +94,11 @@ export const DownloadsScreen = (): React.JSX.Element => {
   const [url, setUrl] = useState('');
   const [job, setJob] = useState<JobDetail | null>(null);
   const [position, setPosition] = useState<number | null>(null);
-  const [lines, setLines] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [imported, setImported] = useState<ImportResult | null>(null);
   const [destKey, setDestKey] = useState('descargas');
   const cleanupRef = useRef<(() => void) | null>(null);
-  const pendingLinesRef = useRef<string[]>([]);
-  const linesTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const finishingRef = useRef<string | null>(null);
   // Destino capturado al crear el job: cambiar los chips a mitad de
   // descarga no mueve el destino de lo que ya está bajando.
@@ -78,10 +107,12 @@ export const DownloadsScreen = (): React.JSX.Element => {
     label: DOWNLOADS_COLLECTION,
   });
 
+  // Al desmontar se deja de mirar el job, pero la notificación de
+  // progreso NO se libera: la descarga sigue en el servidor. Solo se
+  // libera al terminar el job (finishJob) o al empezar otro.
   useEffect(() => () => {
     cleanupRef.current?.();
     cleanupRef.current = null;
-    if (linesTimerRef.current) clearTimeout(linesTimerRef.current);
   }, []);
 
   const kind = parseSpotifyKind(url);
@@ -123,11 +154,6 @@ export const DownloadsScreen = (): React.JSX.Element => {
   const stopWatching = (): void => {
     cleanupRef.current?.();
     cleanupRef.current = null;
-    if (linesTimerRef.current) {
-      clearTimeout(linesTimerRef.current);
-      linesTimerRef.current = null;
-    }
-    pendingLinesRef.current = [];
   };
 
   const finishJob = async (detail: JobDetail): Promise<void> => {
@@ -139,14 +165,47 @@ export const DownloadsScreen = (): React.JSX.Element => {
     stopWatching();
     setJob(detail);
     setBusy(false);
-    if (detail.summary && detail.summary.ok > 0) {
+    const ok = detail.summary?.ok ?? detail.tracks.filter((t) => t.status === 'ok').length;
+    const failed =
+      detail.summary?.failed ?? detail.tracks.filter((t) => t.status === 'failed').length;
+    const name = detail.collection?.name;
+    if (ok > 0) {
       try {
         const result = await importJobFiles(baseUrl, detail, destinationRef.current);
         setImported(result);
         await rescan(true);
+        finishDownloadNotification({
+          ok: true,
+          title: name ? `${name} lista` : 'Descarga lista',
+          body:
+            (result.imported > 0
+              ? `${result.imported} canción(es) guardadas en ${result.destinationLabel}`
+              : `Ya estaban en ${result.destinationLabel}`) +
+            (failed > 0 ? ` · ${failed} no se pudieron descargar` : ''),
+        });
       } catch {
-        setError('El job terminó, pero no se pudieron importar los archivos a la biblioteca.');
+        setError(
+          'Las canciones se descargaron, pero no se pudieron guardar en tu biblioteca. Vuelve a pegar el link para intentarlo otra vez.',
+        );
+        finishDownloadNotification({
+          ok: false,
+          title: 'No se pudo guardar la descarga',
+          body: 'Abre S!Play y vuelve a pegar el link para intentarlo otra vez.',
+        });
       }
+    } else {
+      // detail.error trae el motivo técnico del servidor: no se
+      // muestra, se traduce a una acción.
+      setError(
+        failed > 0
+          ? 'No se pudo descargar ninguna canción. Revisa tu conexión y vuelve a intentarlo en unos minutos.'
+          : 'La descarga no se completó. Revisa que el servicio de descargas siga encendido en Termux y vuelve a intentarlo.',
+      );
+      finishDownloadNotification({
+        ok: false,
+        title: name ? `No se pudo descargar ${name}` : 'La descarga no se completó',
+        body: 'Abre S!Play para ver qué pasó y volver a intentarlo.',
+      });
     }
   };
 
@@ -181,17 +240,9 @@ export const DownloadsScreen = (): React.JSX.Element => {
       id,
       (event) => {
         if (event.type === 'line') {
-          // Agrupadas: el servidor puede mandar muchas lineas por
-          // segundo y cada setState re-renderiza la pantalla.
-          pendingLinesRef.current.push(event.text);
-          if (!linesTimerRef.current) {
-            linesTimerRef.current = setTimeout(() => {
-              linesTimerRef.current = null;
-              const batch = pendingLinesRef.current;
-              pendingLinesRef.current = [];
-              setLines((prev) => [...prev, ...batch].slice(-60));
-            }, 500);
-          }
+          // Líneas crudas del servidor: se ignoran a propósito.
+          // Nada de terminal en la UI; el progreso se cuenta con
+          // las tarjetas por pista y el resumen.
         } else if (event.type === 'track') {
           setJob((prev) => {
             if (!prev) return prev;
@@ -244,7 +295,6 @@ export const DownloadsScreen = (): React.JSX.Element => {
     setError(null);
     setImported(null);
     finishingRef.current = null;
-    setLines([]);
     setJob(null);
     setBusy(true);
     // Destino según tipo de link, capturado ahora.
@@ -271,17 +321,28 @@ export const DownloadsScreen = (): React.JSX.Element => {
         error: null,
         collection: null,
       });
+      // Notificación visible fuera de la app desde que el job
+      // existe; si no hay permiso, degrada sin romper nada.
+      startDownloadNotification({ done: 0, total: 0 });
       watchJob(created.id);
     } catch (err) {
       setBusy(false);
+      clearDownloadNotification();
+      // Sin eco del mensaje técnico del servidor: qué pasó + acción.
       if (err instanceof SpoApiError && err.status === 429) {
         setError(
-          `Límite alcanzado: máximo 10 descargas por hora.${err.retryAfter ? ` Reintenta en ${err.retryAfter} s.` : ''}`,
+          `Llegaste al límite de descargas por ahora.${err.retryAfter ? ` Vuelve a intentarlo en ${err.retryAfter} segundos.` : ' Vuelve a intentarlo en un rato.'}`,
         );
       } else if (err instanceof SpoApiError && err.status === 400) {
-        setError(`${err.message} Solo se aceptan playlists, álbumes y canciones de Spotify.`);
+        setError(
+          'Ese link no es válido. Pega un link de playlist, álbum o canción de Spotify.',
+        );
+      } else if (err instanceof SpoApiError && err.status === 0) {
+        setError(
+          'No hay conexión con el servicio de descargas. Revisa que esté encendido en Termux y que la dirección en Ajustes sea correcta, y vuelve a intentarlo.',
+        );
       } else {
-        setError(err instanceof Error ? err.message : 'No se pudo crear la descarga.');
+        setError('No se pudo empezar la descarga. Vuelve a intentarlo en unos minutos.');
       }
       refreshServer().catch(() => undefined);
     }
@@ -299,6 +360,16 @@ export const DownloadsScreen = (): React.JSX.Element => {
   const okCount = tracks.filter((t) => t.status === 'ok').length;
   const total = job?.summary?.total || tracks.length;
   const percent = total > 0 ? Math.round((doneCount / total) * 100) : 0;
+  const failedCount = tracks.filter((t) => t.status === 'failed').length;
+
+  // La notificación se actualiza con el mismo estado que se ve en
+  // pantalla; el servicio acota la frecuencia (no spam).
+  const currentTitle = tracks.find((t) => t.status === 'downloading')?.title ?? null;
+  const collectionName = job?.collection?.name ?? null;
+  useEffect(() => {
+    if (!busy || !job) return;
+    showDownloadProgress({ collectionName, done: okCount, total, currentTitle });
+  }, [busy, job, collectionName, okCount, total, currentTitle]);
 
   return (
     <View style={styles.root}>
@@ -312,10 +383,10 @@ export const DownloadsScreen = (): React.JSX.Element => {
         />
         <Text style={styles.serverText}>
           {serverOnline === null
-            ? 'Buscando spo-server…'
+            ? 'Buscando el servicio de descargas…'
             : serverOnline
-              ? `spo-server listo en ${baseUrl}`
-              : `Sin conexión con spo-server (${baseUrl}). Levántalo en Termux con pnpm start:web.`}
+              ? 'Servicio de descargas listo'
+              : 'Sin conexión con el servicio de descargas. Enciéndelo en Termux (pnpm start:web) y toca reintentar.'}
         </Text>
         <FocusPressable style={styles.refreshBtn} onPress={() => refreshServer()} accessibilityLabel="Reintentar conexión">
           <Ionicons name="refresh" size={16} color={colors.cyan} />
@@ -403,7 +474,13 @@ export const DownloadsScreen = (): React.JSX.Element => {
           </View>
           {busy ? (
             <Text style={styles.hintText}>
-              La descarga corre en spo-server: puedes salir de esta pantalla y sigue.
+              Puedes salir de la app: la descarga sigue y el progreso se ve en la
+              notificación.
+            </Text>
+          ) : failedCount > 0 && okCount > 0 ? (
+            <Text style={styles.hintText}>
+              {failedCount} canción(es) no se pudieron descargar. Vuelve a pegar el link
+              para reintentar solo las que faltan; las que ya tienes no se duplican.
             </Text>
           ) : null}
           {imported !== null ? (
@@ -429,6 +506,7 @@ export const DownloadsScreen = (): React.JSX.Element => {
         contentContainerStyle={styles.list}
         renderItem={({ item }) => {
           const label = statusLabel(item);
+          const reason = humanTrackReason(item);
           const trackPercent =
             typeof item.progress === 'number'
               ? item.progress
@@ -452,8 +530,8 @@ export const DownloadsScreen = (): React.JSX.Element => {
                 </Text>
                 <Text style={styles.rowArtist} numberOfLines={1}>
                   {item.artists.join(', ')}
-                  {item.reason ? ` · ${item.reason}` : ''}
                 </Text>
+                {reason ? <Text style={styles.rowReason}>{reason}</Text> : null}
                 <View style={styles.rowProgressTrack}>
                   {item.status === 'downloading' ? (
                     // Indeterminado: el servidor no conoce un % real
@@ -486,17 +564,6 @@ export const DownloadsScreen = (): React.JSX.Element => {
             </View>
           );
         }}
-        ListFooterComponent={
-          lines.length > 0 ? (
-            <View style={styles.logBox}>
-              {lines.slice(-8).map((line, i) => (
-                <Text key={`${i}-${line}`} style={styles.logLine} numberOfLines={1}>
-                  {line}
-                </Text>
-              ))}
-            </View>
-          ) : undefined
-        }
       />
     </View>
   );
@@ -561,20 +628,35 @@ const styles = StyleSheet.create({
   btnDisabled: { opacity: 0.55 },
   primaryBtnText: { color: colors.text, fontWeight: '900', fontSize: sizes.bodyFont },
   error: { color: colors.danger, marginTop: 12, fontSize: sizes.bodyFont },
-  jobBox: { marginTop: 16, gap: 8 },
+  jobBox: {
+    marginTop: 16,
+    gap: 8,
+    backgroundColor: colors.surface,
+    borderRadius: sizes.cardRadius,
+    padding: 14,
+  },
   jobStatus: { color: colors.text, fontSize: sizes.bodyFont, fontWeight: '700' },
   progressTrack: { height: 6, borderRadius: 3, backgroundColor: colors.surfaceHigh, overflow: 'hidden' },
   progressFill: { height: 6, backgroundColor: colors.cyan },
   hintText: { color: colors.muted, fontSize: sizes.smallFont },
   okText: { color: colors.ok, fontSize: sizes.bodyFont },
   list: { paddingTop: 14, paddingBottom: 24, gap: 6 },
-  row: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 7 },
+  row: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    paddingVertical: 10,
+    paddingHorizontal: 12,
+    backgroundColor: colors.surface,
+    borderRadius: sizes.cardRadius,
+  },
   cover: { width: 48, height: 48, borderRadius: 8, backgroundColor: colors.surfaceHigh },
   coverFallback: { alignItems: 'center', justifyContent: 'center' },
   coverInitial: { color: colors.cyan, fontSize: 20, fontWeight: '900' },
   rowMeta: { flex: 1, gap: 3 },
   rowTitle: { color: colors.text, fontSize: sizes.bodyFont, fontWeight: '700' },
   rowArtist: { color: colors.muted, fontSize: sizes.smallFont },
+  rowReason: { color: colors.danger, fontSize: sizes.smallFont },
   rowProgressTrack: {
     height: 4,
     borderRadius: 2,
@@ -593,12 +675,4 @@ const styles = StyleSheet.create({
   },
   lyricsBadgeText: { color: colors.cyan, fontSize: 11, fontWeight: '700' },
   statusText: { fontSize: sizes.smallFont, fontWeight: '800', minWidth: 84, textAlign: 'right' },
-  logBox: {
-    marginTop: 16,
-    backgroundColor: colors.surface,
-    borderRadius: sizes.cardRadius,
-    padding: 12,
-    gap: 3,
-  },
-  logLine: { color: colors.muted, fontSize: 12, fontFamily: 'monospace' },
 });

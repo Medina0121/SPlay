@@ -214,7 +214,7 @@ const SystemCollectionCard = memo(
       onPress={() => onOpen(item.key)}
       accessibilityRole="button"
       accessibilityLabel={`${item.name}. ${item.detail}`}
-      accessibilityHint="Abre esta colección"
+      accessibilityHint="Abrir esta colección"
     >
       <Ionicons name={item.icon} size={isTV ? 30 : 24} color={colors.cyan} />
       <Text style={styles.systemCardName} numberOfLines={2}>
@@ -245,7 +245,7 @@ const PlaylistCollectionCard = memo(
       onPress={() => onOpen(item.key)}
       accessibilityRole="button"
       accessibilityLabel={`${item.name}. ${item.detail}`}
-      accessibilityHint="Abre esta playlist"
+      accessibilityHint="Abrir esta playlist"
     >
       {item.coverTrack ? (
         <Cover track={item.coverTrack} size={width - spacing.md * 2} />
@@ -337,7 +337,7 @@ export const MusicScreen = ({
         detail:
           favoriteCount > 0
             ? `${favoriteCount} ${favoriteCount === 1 ? 'canción' : 'canciones'}`
-            : 'Sin favoritos aún',
+            : 'Sin favoritos',
         icon: 'heart-outline',
       },
       {
@@ -346,7 +346,7 @@ export const MusicScreen = ({
         detail:
           totalPlays > 0
             ? `${totalPlays} ${totalPlays === 1 ? 'reproducción' : 'reproducciones'}`
-            : 'Sin conteo aún',
+            : 'Sin reproducciones',
         icon: 'flame-outline',
       },
       {
@@ -355,7 +355,7 @@ export const MusicScreen = ({
         detail:
           recent.length > 0
             ? `Última: ${formatLastPlayed(playStats[recent[0].id]?.lastAt ?? 0)}`
-            : 'Nada reciente aún',
+            : 'Sin reproducciones',
         icon: 'time-outline',
       },
       {
@@ -367,7 +367,7 @@ export const MusicScreen = ({
       {
         key: 'con-letra',
         name: 'Con letra',
-        detail: `${withLyrics} para cantar`,
+        detail: `${withLyrics} con letra`,
         icon: 'text-outline',
       },
     ];
@@ -378,7 +378,7 @@ export const MusicScreen = ({
       collections.map((c) => ({
         key: c.name,
         name: c.name,
-        detail: `${c.tracks.length} canciones · ${c.tracks.filter((t) => t.lyricsUri).length} con letra`,
+        detail: `${c.tracks.length} ${c.tracks.length === 1 ? 'canción' : 'canciones'} · ${c.tracks.filter((t) => t.lyricsUri).length} con letra`,
         coverTrack: c.tracks[0] ?? null,
       })),
     [collections],
@@ -424,17 +424,17 @@ export const MusicScreen = ({
               ? 'Recientes'
               : view;
   const viewSubtitle = searching
-    ? 'En toda tu biblioteca'
+    ? 'En toda la biblioteca'
     : view === 'mas-escuchadas'
       ? 'Ordenadas por veces escuchadas'
       : view === 'recientes'
         ? 'Ordenadas por última reproducción'
         : view === 'favoritos'
-          ? 'En el orden en que los marcaste'
+          ? 'En orden de marcado'
           : view === 'con-letra'
-            ? 'Listas para cantar'
+            ? 'Canciones con letra sincronizada'
             : view === 'todas'
-              ? 'Toda tu biblioteca'
+              ? 'Todas las canciones'
               : 'Playlist';
 
   const visibleRef = useRef<Track[]>(visible);
@@ -464,7 +464,7 @@ export const MusicScreen = ({
   const homeHeader = (
     <View>
       <Text style={styles.sectionTitle} accessibilityRole="header">
-        Tu biblioteca
+        Biblioteca
       </Text>
       <FlatList
         data={systemCards}
@@ -478,7 +478,7 @@ export const MusicScreen = ({
       />
       <View style={styles.sectionHead}>
         <Text style={styles.sectionTitle} accessibilityRole="header">
-          Tus playlists
+          Playlists
         </Text>
         <Text style={styles.sectionDetail}>
           {collections.length} {collections.length === 1 ? 'playlist' : 'playlists'}
@@ -494,7 +494,7 @@ export const MusicScreen = ({
           S<Text style={styles.logoAccent}>!</Text>Play
         </Text>
         <Text style={styles.subtitle}>
-          {totalTracks} canciones · {withLyrics} con letra
+          {totalTracks} {totalTracks === 1 ? 'canción' : 'canciones'} · {withLyrics} con letra
           {scanning ? ' · escaneando…' : ''}
         </Text>
       </View>
@@ -503,11 +503,11 @@ export const MusicScreen = ({
         <View style={styles.empty}>
           <Ionicons name="folder-open-outline" size={44} color={colors.accent} />
           <Text style={styles.emptyTitle} accessibilityRole="header">
-            Elige tu carpeta de música
+            Sin carpeta de música
           </Text>
           <Text style={styles.emptyText}>
-            La que ya usa spo en Termux: Almacenamiento interno › Music › Spotify.
-            S!Play la lee tal cual, sin copiar ni duplicar tus canciones.
+            Carpeta usada por spo en Termux: Almacenamiento interno › Music › Spotify.
+            La lectura es directa, sin copia de archivos.
           </Text>
           <FocusPressable
             style={styles.primaryBtn}
@@ -520,7 +520,8 @@ export const MusicScreen = ({
           {isTV ? (
             <Text style={styles.emptyText}>
               En TV el selector de carpeta puede no estar disponible en todos los
-              boxes; si no abre, usa Descargas con el servidor por IP.
+              boxes. En ese caso, Descargas puede usar el servidor de la red local
+              (Ajustes › Avanzado).
             </Text>
           ) : null}
         </View>
@@ -533,12 +534,12 @@ export const MusicScreen = ({
         <TextInput
           value={query}
           onChangeText={setQuery}
-          placeholder="Buscar en tu biblioteca"
+          placeholder="Buscar en la biblioteca"
           placeholderTextColor={colors.muted}
           style={styles.search}
           returnKeyType="search"
           accessibilityRole="search"
-          accessibilityLabel="Buscar en tu biblioteca"
+          accessibilityLabel="Buscar en la biblioteca"
         />
         {searching ? (
           <FocusPressable
@@ -554,7 +555,7 @@ export const MusicScreen = ({
           style={styles.searchBtn}
           onPress={() => rescan(true)}
           accessibilityRole="button"
-          accessibilityLabel="Re-escanear biblioteca"
+          accessibilityLabel="Volver a escanear la biblioteca"
         >
           <Ionicons name="refresh" size={18} color={colors.cyan} />
         </FocusPressable>
@@ -573,8 +574,8 @@ export const MusicScreen = ({
             settings.musicDirUri ? (
               <Text style={styles.emptyText}>
                 {scanning
-                  ? 'Escaneando tu carpeta…'
-                  : 'Aún no hay playlists en esta carpeta. Las colecciones de arriba siguen disponibles.'}
+                  ? 'Escaneando la carpeta…'
+                  : 'Sin playlists en esta carpeta. Las colecciones anteriores siguen disponibles.'}
               </Text>
             ) : undefined
           }
@@ -633,16 +634,16 @@ export const MusicScreen = ({
               settings.musicDirUri ? (
                 <Text style={styles.emptyText}>
                   {scanning
-                    ? 'Escaneando tu carpeta…'
+                    ? 'Escaneando la carpeta…'
                     : searching
-                      ? `Sin resultados para “${debouncedQuery.trim()}”. Prueba con otro título o artista.`
+                      ? `Sin resultados para “${debouncedQuery.trim()}”.`
                       : view === 'favoritos'
-                        ? 'Aún no tienes favoritos. Toca el corazón en una canción o en el reproductor.'
+                        ? 'Sin favoritos. El corazón en una canción o en el reproductor marca un favorito.'
                         : view === 'mas-escuchadas'
-                          ? 'Todavía no hay reproducciones que contar. Una canción suma cuando la escuchas al menos 30 segundos o la mitad, lo que sea menor.'
+                          ? 'Sin reproducciones registradas. Una canción suma cuando se reproduce al menos 30 segundos o la mitad, lo que sea menor.'
                           : view === 'recientes'
-                            ? 'Todavía no hay reproducciones recientes. Al escuchar una canción de verdad, aparecerá aquí primero.'
-                            : 'No hay canciones aquí todavía.'}
+                            ? 'Sin reproducciones recientes. Las canciones escuchadas aparecen aquí, de la más reciente a la más antigua.'
+                            : 'Sin canciones en esta colección.'}
                 </Text>
               ) : undefined
             }

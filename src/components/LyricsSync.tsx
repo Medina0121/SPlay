@@ -57,14 +57,14 @@ export const LyricsSyncControl = ({
       </View>
       <Text style={styles.help}>
         {entry?.status === 'applied'
-          ? `Sincronía automática aplicada (${formatOffset(offset)}). Si aún no calza, corrígela aquí: tu ajuste manda. Restablecer vuelve a revisar sola.`
+          ? `Sincronía automática aplicada (${formatOffset(offset)}). El ajuste manual tiene prioridad. Restablecer repite la revisión automática.`
           : entry?.status === 'aligned'
-            ? 'Sincronía revisada automáticamente: sin desfase. Si no calza, ajústala aquí: adelantada, baja; atrasada, sube.'
+            ? 'Revisión automática: sin desfase. Ajuste manual: letra adelantada, bajar; letra atrasada, subir.'
             : entry?.status === 'none'
-              ? 'Sincronía revisada: sin versión comparable en LRCLIB. Si no calza, ajústala aquí: adelantada, baja; atrasada, sube.'
+              ? 'Revisión automática: sin versión comparable en LRCLIB. Ajuste manual: letra adelantada, bajar; letra atrasada, subir.'
               : entry?.status === 'manual'
-                ? 'Ajuste manual tuyo: manda sobre el automático. Restablecer lo suelta y la app revisa sola de nuevo.'
-                : 'La sincronía se detecta sola al reproducir. Si una letra no calza, ajústala aquí: adelantada, baja; atrasada, sube.'}
+                ? 'Ajuste manual activo, con prioridad sobre el automático. Restablecer lo elimina y repite la revisión automática.'
+                : 'La sincronía se revisa al reproducir. Ajuste manual: letra adelantada, bajar; letra atrasada, subir.'}
       </Text>
       <View style={styles.row}>
         <FocusPressable style={styles.btn} onPress={() => nudge(-0.5)} accessibilityLabel="Letra adelantada: bajar medio segundo">
@@ -84,11 +84,11 @@ export const LyricsSyncControl = ({
         <FocusPressable
           style={styles.calibrateBtn}
           onPress={calibrate}
-          accessibilityLabel={`Sincronizar ahora: toca cuando empiece la línea ${target.text}`}
+          accessibilityLabel={`Sincronizar ahora: pulsar cuando empiece la línea ${target.text}`}
         >
           <Ionicons name="locate-outline" size={16} color={colors.text} />
           <Text style={styles.calibrateText} numberOfLines={2}>
-            Toca justo cuando empiece: “{target.text}”
+            Pulsar cuando empiece: “{target.text}”
           </Text>
         </FocusPressable>
       ) : null}

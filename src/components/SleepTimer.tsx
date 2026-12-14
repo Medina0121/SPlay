@@ -19,12 +19,12 @@ const SleepCountdown = memo((): React.JSX.Element | null => {
   if (progress.sleepMode === 'minutes' && progress.sleepRemainingSec !== null) {
     return (
       <Text style={styles.countdown} accessibilityLiveRegion="polite">
-        pausa en {formatRemaining(progress.sleepRemainingSec)}
+        Pausa en {formatRemaining(progress.sleepRemainingSec)}
       </Text>
     );
   }
   if (progress.sleepMode === 'endOfTrack') {
-    return <Text style={styles.countdown}>pausa al terminar esta canción</Text>;
+    return <Text style={styles.countdown}>Pausa al terminar la canción actual</Text>;
   }
   return null;
 });

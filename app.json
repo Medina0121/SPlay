@@ -51,7 +51,14 @@
           }
         }
       ],
-      "expo-image"
+      "expo-image",
+      [
+        "expo-notifications",
+        {
+          "icon": "./assets/images/adaptive-icon.png",
+          "color": "#FF2E88"
+        }
+      ]
     ],
     "scheme": "splay",
     "slug": "splay",
