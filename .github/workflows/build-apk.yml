@@ -37,7 +37,7 @@ jobs:
         with: { distribution: temurin, java-version: '17' }
       - uses: android-actions/setup-android@v3
         with:
-          packages: 'platform-tools build-tools;35.0.0 platforms;android-35'
+          packages: 'platform-tools build-tools;37.0.0 platforms;android-37 ndk;27.1.12297006'
       - name: Revisar secretos
         if: github.event_name == 'push' || inputs.signed
         env:
@@ -55,7 +55,7 @@ jobs:
         run: node scripts/generar-iconos.mjs
       - name: Prebuild
         env:
-          EXPO_TV: ${{ matrix.variant == 'tv' && '1' || '' }}
+          EXPO_TV: ${{ matrix.variant == 'tv' && '1' || '0' }}
         run: npx expo prebuild --platform android --non-interactive --clean
       - name: Verificar TV leanback y Cast fijado
         if: matrix.variant == 'tv'
@@ -68,9 +68,10 @@ jobs:
         env:
           KS: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           KP: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KA: ${{ secrets.ANDROID_KEY_ALIAS }}
         run: |
           printf '%s' "$KS" | tr -d ' \n\r\t' | base64 -di > android/app/release.keystore
-          keytool -list -keystore android/app/release.keystore -storepass "$KP" >/dev/null
+          keytool -list -keystore android/app/release.keystore -storepass "$KP" -alias "$KA" >/dev/null
       - name: Compilar firmado
         if: github.event_name == 'push' || inputs.signed
         working-directory: android
@@ -78,17 +79,24 @@ jobs:
           KP: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           KA: ${{ secrets.ANDROID_KEY_ALIAS }}
           KEP: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: ./gradlew :app:assembleRelease --no-daemon -Pandroid.injected.signing.store.file="$GITHUB_WORKSPACE/android/app/release.keystore" -Pandroid.injected.signing.store.password="$KP" -Pandroid.injected.signing.key.alias="$KA" -Pandroid.injected.signing.key.password="$KEP"
+        run: ./gradlew :app:assembleRelease --no-daemon --stacktrace -Pandroid.injected.signing.store.file="$GITHUB_WORKSPACE/android/app/release.keystore" -Pandroid.injected.signing.store.password="$KP" -Pandroid.injected.signing.key.alias="$KA" -Pandroid.injected.signing.key.password="$KEP" 2>&1 | tee ../gradle-build.log; test ${PIPESTATUS[0]} -eq 0
       - name: Compilar prueba sin secretos
         if: github.event_name == 'workflow_dispatch' && !inputs.signed
         working-directory: android
-        run: ./gradlew :app:assembleRelease --no-daemon
+        run: ./gradlew :app:assembleRelease --no-daemon --stacktrace 2>&1 | tee ../gradle-build.log; test ${PIPESTATUS[0]} -eq 0
       - name: Renombrar y verificar bundle
         run: |
           mkdir -p out
           cp android/app/build/outputs/apk/release/app-release.apk "out/SPlay-${{ matrix.variant }}.apk"
           unzip -l "out/SPlay-${{ matrix.variant }}.apk" | grep -E 'index.android.bundle|classes.dex'
           ls -lh out/
+      - name: Log de compilación si falla
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gradle-log-${{ matrix.variant }}
+          path: gradle-build.log
+          if-no-files-found: ignore
       - uses: actions/upload-artifact@v4
         with:
           name: splay-${{ matrix.variant }}-apk
