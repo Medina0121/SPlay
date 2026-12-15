@@ -68,39 +68,41 @@ jobs:
           KS: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           KP: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           KA: ${{ secrets.ANDROID_KEY_ALIAS }}
-          KEP: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          # Trim de espacios/saltos al pegar secretos: un salto final en
-          # la contraseña de la llave pasa la revisión del almacén pero
-          # truena al firmar (BadPadding en packageRelease, run 5).
+          # Trim de espacios/saltos al pegar secretos.
+          # Solo 3 secretos: crear-keystore.sh genera PKCS12 con
+          # storepass = keypass (misma contraseña), así que firmar usa
+          # ANDROID_KEYSTORE_PASSWORD también como key password.
+          # ANDROID_KEY_PASSWORD ya no se usa: en run 6 ese secreto era
+          # distinto y packageRelease tronó BadPadding tras compilar,
+          # aunque certreq pasó (en PKCS12 no prueba un keypass distinto:
+          # falso positivo). Puede borrarse ese secreto.
           trim() { printf '%s' "$1" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'; }
           KS="$(printf '%s' "$KS" | tr -d ' \n\r\t')"
-          KP="$(trim "$KP")"; KA="$(trim "$KA")"; KEP="$(trim "$KEP")"
+          KP="$(trim "$KP")"; KA="$(trim "$KA")"
           test -n "$KS" || { echo 'Falta ANDROID_KEYSTORE_BASE64'; exit 1; }
           test -n "$KP" || { echo 'Falta ANDROID_KEYSTORE_PASSWORD'; exit 1; }
           test -n "$KA" || { echo 'Falta ANDROID_KEY_ALIAS'; exit 1; }
-          test -n "$KEP" || { echo 'Falta ANDROID_KEY_PASSWORD'; exit 1; }
-      # Falla en segundos, no tras compilar 8 minutos: certreq obliga a
-      # descifrar la llave privada con ANDROID_KEY_PASSWORD. Revisar
-      # solo storepass+alias (keytool -list) no detecta key password mala.
+      # Falla en segundos, no tras compilar: certreq con keypass =
+      # contraseña del almacén, que es exactamente lo que usará Gradle
+      # al firmar (garantizado por crear-keystore.sh).
       - name: Verificar llave de firma
         if: github.event_name == 'push' || inputs.signed
         env:
           KS: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           KP: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           KA: ${{ secrets.ANDROID_KEY_ALIAS }}
-          KEP: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           trim() { printf '%s' "$1" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'; }
-          KP="$(trim "$KP")"; KA="$(trim "$KA")"; KEP="$(trim "$KEP")"
+          KP="$(trim "$KP")"; KA="$(trim "$KA")"
           TMPKS="$(mktemp)"; TMPCSR="$(mktemp)"
           trap 'rm -f "$TMPKS" "$TMPCSR"' EXIT
           printf '%s' "$KS" | tr -d ' \n\r\t' | base64 -di > "$TMPKS" \
             || { echo 'ANDROID_KEYSTORE_BASE64 no decodifica como base64'; exit 1; }
           keytool -list -keystore "$TMPKS" -storepass "$KP" -alias "$KA" >/dev/null 2>&1 \
             || { echo 'ANDROID_KEYSTORE_PASSWORD o ANDROID_KEY_ALIAS no coinciden con el keystore'; exit 1; }
-          keytool -certreq -keystore "$TMPKS" -storepass "$KP" -alias "$KA" -keypass "$KEP" -file "$TMPCSR" >/dev/null 2>&1 \
-            || { echo 'ANDROID_KEY_PASSWORD no descifra la llave privada; revisa ese secreto'; exit 1; }
+          keytool -certreq -keystore "$TMPKS" -storepass "$KP" -alias "$KA" -keypass "$KP" -file "$TMPCSR" >/dev/null 2>&1 \
+            || { echo 'La contraseña del almacén no descifra la llave privada; el keystore no se generó con scripts/crear-keystore.sh o está dañado'; exit 1; }
           echo 'Llave de firma verificada'
       - run: npm ci
       - name: Iconos
@@ -121,27 +123,25 @@ jobs:
           KS: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           KP: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           KA: ${{ secrets.ANDROID_KEY_ALIAS }}
-          KEP: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           trim() { printf '%s' "$1" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'; }
-          KP="$(trim "$KP")"; KA="$(trim "$KA")"; KEP="$(trim "$KEP")"
+          KP="$(trim "$KP")"; KA="$(trim "$KA")"
           printf '%s' "$KS" | tr -d ' \n\r\t' | base64 -di > android/app/release.keystore
           keytool -list -keystore android/app/release.keystore -storepass "$KP" -alias "$KA" >/dev/null 2>&1 \
             || { echo 'ANDROID_KEYSTORE_PASSWORD o ANDROID_KEY_ALIAS no coinciden con el keystore'; exit 1; }
           TMPCSR="$(mktemp)"; trap 'rm -f "$TMPCSR"' EXIT
-          keytool -certreq -keystore android/app/release.keystore -storepass "$KP" -alias "$KA" -keypass "$KEP" -file "$TMPCSR" >/dev/null 2>&1 \
-            || { echo 'ANDROID_KEY_PASSWORD no descifra la llave privada; revisa ese secreto'; exit 1; }
+          keytool -certreq -keystore android/app/release.keystore -storepass "$KP" -alias "$KA" -keypass "$KP" -file "$TMPCSR" >/dev/null 2>&1 \
+            || { echo 'La contraseña del almacén no descifra la llave privada; el keystore no se generó con scripts/crear-keystore.sh o está dañado'; exit 1; }
       - name: Compilar firmado
         if: github.event_name == 'push' || inputs.signed
         working-directory: android
         env:
           KP: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           KA: ${{ secrets.ANDROID_KEY_ALIAS }}
-          KEP: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           trim() { printf '%s' "$1" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'; }
-          KP="$(trim "$KP")"; KA="$(trim "$KA")"; KEP="$(trim "$KEP")"
-          ./gradlew :app:assembleRelease --no-daemon --stacktrace -Pandroid.injected.signing.store.file="$GITHUB_WORKSPACE/android/app/release.keystore" -Pandroid.injected.signing.store.password="$KP" -Pandroid.injected.signing.key.alias="$KA" -Pandroid.injected.signing.key.password="$KEP" 2>&1 | tee ../gradle-build.log; test ${PIPESTATUS[0]} -eq 0
+          KP="$(trim "$KP")"; KA="$(trim "$KA")"
+          ./gradlew :app:assembleRelease --no-daemon --stacktrace -Pandroid.injected.signing.store.file="$GITHUB_WORKSPACE/android/app/release.keystore" -Pandroid.injected.signing.store.password="$KP" -Pandroid.injected.signing.key.alias="$KA" -Pandroid.injected.signing.key.password="$KP" 2>&1 | tee ../gradle-build.log; test ${PIPESTATUS[0]} -eq 0
       - name: Compilar prueba sin secretos
         if: github.event_name == 'workflow_dispatch' && !inputs.signed
         working-directory: android
