@@ -17,7 +17,7 @@ import {
   useAudioPlayerStatus,
 } from 'expo-audio';
 import type { Collection, Settings, Track } from '../types';
-import { loadSettings, saveSettings, serverBaseUrl } from '../services/settings';
+import { castBaseUrl, defaultSettings, loadSettings, saveSettings, serverBaseUrl } from '../services/settings';
 import { readLyrics, scanLibrary } from '../services/library';
 import { checkServer } from '../services/spoApi';
 import Constants, { AppOwnership, ExecutionEnvironment } from 'expo-constants';
@@ -68,6 +68,7 @@ type AppState = {
   settings: Settings;
   updateSettings: (patch: Partial<Settings>) => void;
   baseUrl: string;
+  castBaseUrl: string;
   serverOnline: boolean | null;
   refreshServer: () => Promise<void>;
   collections: Collection[];
@@ -142,11 +143,7 @@ export const useApp = (): AppState => {
 };
 
 export const AppProvider = ({ children }: { children: React.ReactNode }): React.JSX.Element => {
-  const [settings, setSettings] = useState<Settings>({
-    serverHost: '127.0.0.1',
-    serverPort: '3000',
-    musicDirUri: null,
-  });
+  const [settings, setSettings] = useState<Settings>(defaultSettings);
   const [serverOnline, setServerOnline] = useState<boolean | null>(null);
   const [collections, setCollections] = useState<Collection[]>([]);
   const [totalTracks, setTotalTracks] = useState(0);
@@ -210,6 +207,7 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
   }, [status.playing, status.currentTime, status.error]);
   const current = currentIndex >= 0 ? (queue[currentIndex] ?? null) : null;
   const baseUrl = useMemo(() => serverBaseUrl(settings), [settings]);
+  const castUrl = useMemo(() => castBaseUrl(settings), [settings]);
 
   const scannedForRef = useRef<string | null | undefined>(undefined);
   const rescan = useCallback(async (force = false): Promise<void> => {
@@ -234,8 +232,8 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
   }, [settings.musicDirUri]);
 
   const refreshServer = useCallback(async (): Promise<void> => {
-    setServerOnline(await checkServer(baseUrl));
-  }, [baseUrl]);
+    setServerOnline(await checkServer(baseUrl, settings.accessCode));
+  }, [baseUrl, settings.accessCode]);
 
   useEffect(() => {
     let alive = true;
@@ -803,6 +801,7 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
     settings,
     updateSettings,
     baseUrl,
+    castBaseUrl: castUrl,
     serverOnline,
     refreshServer,
     collections,
@@ -851,7 +850,7 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
     cycleRepeat,
   }), [
     hydrated, retryCurrent, dismissPlayerError,
-    settings, updateSettings, baseUrl, serverOnline, refreshServer,
+    settings, updateSettings, baseUrl, castUrl, serverOnline, refreshServer,
     collections, totalTracks, withLyrics, folderError, scanning, rescan,
     queue, currentIndex, current, shuffle, repeat, playerError,
     playStats, favorites, isFavorite, toggleFavorite, lyricsOffset, lyricsOffsetSource, lyricsOffsetEntry, setLyricsOffset, clearLyricsOffset,

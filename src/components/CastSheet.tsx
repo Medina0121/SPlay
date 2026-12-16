@@ -73,7 +73,7 @@ const SheetBody = ({ onClose, castDevices, client, sessionManager }: SheetCorePr
   }, []);
 
   const loadOnTv = useCallback(async (device: TvDevice, track: Track): Promise<void> => {
-    const urls = await castUrls(app.baseUrl, track);
+    const urls = await castUrls(app.castBaseUrl, track);
     if (device.kind === 'dlna') {
       await dlnaPlay(device, track, urls);
     } else {

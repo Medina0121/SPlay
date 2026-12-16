@@ -171,7 +171,7 @@ export const DownloadsScreen = (): React.JSX.Element => {
     const name = detail.collection?.name;
     if (ok > 0) {
       try {
-        const result = await importJobFiles(baseUrl, detail, destinationRef.current);
+        const result = await importJobFiles(baseUrl, detail, destinationRef.current, settings.accessCode);
         setImported(result);
         await rescan(true);
         finishDownloadNotification({
@@ -216,7 +216,7 @@ export const DownloadsScreen = (): React.JSX.Element => {
 
     const pollOnce = async (): Promise<void> => {
       try {
-        const detail = await getJob(baseUrl, id);
+        const detail = await getJob(baseUrl, id, settings.accessCode);
         if (stopped) return;
         setJob(detail);
         if (TERMINAL.has(detail.status)) {
@@ -272,6 +272,7 @@ export const DownloadsScreen = (): React.JSX.Element => {
         }
       },
       startFastPolling,
+      settings.accessCode,
     );
 
     // Aunque SSE funcione, un polling lento mantiene el detalle
@@ -309,7 +310,7 @@ export const DownloadsScreen = (): React.JSX.Element => {
             }
           : { kind: 'descargas', label: DOWNLOADS_COLLECTION };
     try {
-      const created = await createJob(baseUrl, trimmed);
+      const created = await createJob(baseUrl, trimmed, settings.accessCode);
       setPosition(created.position);
       setJob({
         id: created.id,

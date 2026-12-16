@@ -3,7 +3,7 @@
 // de casa y se elige el dispositivo, sin direcciones ni ajustes.
 
 import React, { useState } from 'react';
-import { ScrollView, StyleSheet, Text, View } from 'react-native';
+import { ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { colors, isTV, sizes } from '../theme';
 import { useApp } from '../state/AppProvider';
@@ -12,10 +12,13 @@ import { FocusPressable } from '../components/ui';
 import { SleepTimerControl } from '../components/SleepTimer';
 import { CastButton } from '../components/CastSheet';
 import { requestUpdateCheck } from '../services/updates';
+import { LOCAL_SERVER_URL, REMOTE_SERVER_URL } from '../services/settings';
 
 export const SettingsScreen = (): React.JSX.Element => {
   const app = useApp();
   const [libraryMessage, setLibraryMessage] = useState<string | null>(null);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [codeDraft, setCodeDraft] = useState<string | null>(null);
   const chooseFolder = async (): Promise<void> => {
     const uri = await pickMusicDirectory().catch(() => null);
     if (uri) {
@@ -106,6 +109,69 @@ export const SettingsScreen = (): React.JSX.Element => {
         ajuste manual está en la letra expandida del reproductor y en karaoke;
         tiene prioridad sobre el automático.
       </Text>
+
+      <Text style={styles.section} accessibilityRole="header">
+        Descargas
+      </Text>
+      <Text style={styles.help}>
+        Las descargas llegan desde el servidor de casa. Si se pide un código
+        de acceso, se escribe una vez aquí y queda guardado.
+      </Text>
+      <View style={styles.row}>
+        <FocusPressable
+          style={styles.secondaryBtn}
+          onPress={() => setAdvancedOpen((v) => !v)}
+          accessibilityRole="button"
+          accessibilityLabel={advancedOpen ? 'Ocultar opciones avanzadas de descargas' : 'Mostrar opciones avanzadas de descargas'}
+        >
+          <Ionicons name={advancedOpen ? 'chevron-up' : 'chevron-down'} size={18} color={colors.cyan} />
+          <Text style={styles.secondaryBtnText}>Avanzado</Text>
+        </FocusPressable>
+      </View>
+      {advancedOpen ? (
+        <View style={styles.tvCard}>
+          <Text style={styles.fieldLabel}>Código de acceso</Text>
+          <TextInput
+            style={styles.input}
+            value={codeDraft ?? app.settings.accessCode}
+            onChangeText={setCodeDraft}
+            onEndEditing={() => {
+              if (codeDraft !== null) app.updateSettings({ accessCode: codeDraft.trim() });
+              setCodeDraft(null);
+              app.refreshServer().catch(() => undefined);
+            }}
+            secureTextEntry
+            autoCapitalize="none"
+            autoCorrect={false}
+            placeholder="Código que te compartieron"
+            placeholderTextColor={colors.muted}
+            accessibilityLabel="Código de acceso para descargas"
+          />
+          <Text style={styles.help}>
+            {app.settings.serverUrl === LOCAL_SERVER_URL
+              ? 'Ahora las descargas usan este celular (Termux), sin código.'
+              : 'Ahora las descargas usan el servidor de casa.'}
+          </Text>
+          <View style={styles.row}>
+            <FocusPressable
+              style={styles.secondaryBtn}
+              onPress={() => app.updateSettings({ serverUrl: REMOTE_SERVER_URL })}
+              accessibilityRole="button"
+              accessibilityLabel="Usar el servidor de casa para descargas"
+            >
+              <Text style={styles.secondaryBtnText}>Servidor de casa</Text>
+            </FocusPressable>
+            <FocusPressable
+              style={styles.secondaryBtn}
+              onPress={() => app.updateSettings({ serverUrl: LOCAL_SERVER_URL })}
+              accessibilityRole="button"
+              accessibilityLabel="Usar este celular con Termux para descargas"
+            >
+              <Text style={styles.secondaryBtnText}>Este celular (Termux)</Text>
+            </FocusPressable>
+          </View>
+        </View>
+      ) : null}
 
       <Text style={styles.section} accessibilityRole="header">
         Acerca de

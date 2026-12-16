@@ -38,11 +38,15 @@ export class SpoApiError extends Error {
 
 const TIMEOUT_MS = 8000;
 
-const fetchJson = async (url: string, init?: RequestInit): Promise<unknown> => {
+export const ACCESS_CODE_HEADER = 'x-spo-access-code';
+const authHeaders = (accessCode?: string): Record<string, string> =>
+  accessCode?.trim() ? { [ACCESS_CODE_HEADER]: accessCode.trim() } : {};
+
+const fetchJson = async (url: string, init?: RequestInit, accessCode?: string): Promise<unknown> => {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
   try {
-    const res = await fetch(url, { ...init, signal: controller.signal });
+    const res = await fetch(url, { ...init, headers: { ...authHeaders(accessCode), ...(init?.headers as Record<string,string> | undefined) }, signal: controller.signal });
     const body = (await res.json().catch(() => null)) as { error?: string } | null;
     if (!res.ok) {
       throw new SpoApiError(
@@ -55,7 +59,7 @@ const fetchJson = async (url: string, init?: RequestInit): Promise<unknown> => {
   } catch (err) {
     if (err instanceof SpoApiError) throw err;
     throw new SpoApiError(
-      'No se pudo conectar con spo-server. Revisa que Termux esté corriendo con pnpm start:web y que la IP/puerto en Ajustes sean correctos.',
+      'No se pudo conectar con el servicio de descargas. Revisa tu conexión y el código de acceso en Ajustes.',
       0,
     );
   } finally {
@@ -63,9 +67,9 @@ const fetchJson = async (url: string, init?: RequestInit): Promise<unknown> => {
   }
 };
 
-export const checkServer = async (baseUrl: string): Promise<boolean> => {
+export const checkServer = async (baseUrl: string, accessCode?: string): Promise<boolean> => {
   try {
-    await fetchJson(`${baseUrl}/api/jobs`);
+    await fetchJson(`${baseUrl}/api/jobs`, undefined, accessCode);
     return true;
   } catch {
     return false;
@@ -74,17 +78,17 @@ export const checkServer = async (baseUrl: string): Promise<boolean> => {
 
 export type CreatedJob = { id: string; status: string; position: number };
 
-export const createJob = async (baseUrl: string, url: string): Promise<CreatedJob> => {
+export const createJob = async (baseUrl: string, url: string, accessCode?: string): Promise<CreatedJob> => {
   const body = (await fetchJson(`${baseUrl}/api/jobs`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ url }),
-  })) as CreatedJob;
+  }, accessCode)) as CreatedJob;
   return body;
 };
 
-export const getJob = async (baseUrl: string, id: string): Promise<JobDetail> =>
-  (await fetchJson(`${baseUrl}/api/jobs/${id}`)) as JobDetail;
+export const getJob = async (baseUrl: string, id: string, accessCode?: string): Promise<JobDetail> =>
+  (await fetchJson(`${baseUrl}/api/jobs/${id}`, undefined, accessCode)) as JobDetail;
 
 // Tipo de link de Spotify pegado, para decidir la UI de destino:
 // track suelto elige colección; playlist/álbum va a carpeta con su
@@ -128,6 +132,7 @@ export const subscribeJobEvents = (
   id: string,
   onEvent: (event: JobEvent) => void,
   onFailure: () => void,
+  accessCode?: string,
 ): (() => void) => {
   const xhr = new XMLHttpRequest();
   let seen = 0;
@@ -189,6 +194,7 @@ export const subscribeJobEvents = (
 
   xhr.open('GET', `${baseUrl}/api/jobs/${id}/events`);
   xhr.setRequestHeader('Accept', 'text/event-stream');
+  if (accessCode?.trim()) xhr.setRequestHeader(ACCESS_CODE_HEADER, accessCode.trim());
   xhr.onreadystatechange = () => {
     if (closed) return;
     if (xhr.readyState === 3 || xhr.readyState === 4) {
@@ -325,6 +331,7 @@ const downloadToTemp = async (
   url: string,
   fileName: string,
   maxBytes: number,
+  accessCode?: string,
 ): Promise<File> => {
   const tempDir = new Directory(Paths.cache, 'splay-import');
   if (!tempDir.exists) tempDir.create({ intermediates: true });
@@ -332,7 +339,7 @@ const downloadToTemp = async (
   let timer: ReturnType<typeof setTimeout> | null = null;
   try {
     await Promise.race([
-      File.downloadFileAsync(url, temp, { idempotent: true }),
+      File.downloadFileAsync(url, temp, { idempotent: true, headers: authHeaders(accessCode) }),
       new Promise<never>((_, reject) => {
         timer = setTimeout(
           () => reject(new Error('timeout de importación')),
@@ -385,6 +392,7 @@ export const importJobFiles = async (
   baseUrl: string,
   job: JobDetail,
   destination: ImportDestination = { kind: 'descargas', label: 'Descargas' },
+  accessCode?: string,
 ): Promise<ImportResult> => {
   const target = await resolveTarget(job, destination);
   const existing = await existingNames(target);
@@ -407,7 +415,7 @@ export const importJobFiles = async (
     }
     const fileUrl = `${baseUrl}/api/jobs/${job.id}/files/${encodeURIComponent(relPath)}`;
     try {
-      const temp = await downloadToTemp(fileUrl, fileName, MAX_AUDIO_BYTES);
+      const temp = await downloadToTemp(fileUrl, fileName, MAX_AUDIO_BYTES, accessCode);
       await placeFile(temp, target, fileName);
     } catch {
       // Una pista que no baja no debe tumbar la importación entera.
@@ -426,6 +434,7 @@ export const importJobFiles = async (
           `${baseUrl}/api/jobs/${job.id}/files/${encodeURIComponent(lrcRel)}`,
           lrcName,
           MAX_LRC_BYTES,
+          accessCode,
         );
         await placeFile(temp, target, lrcName);
         existing.add(lrcName.toLowerCase());

@@ -73,7 +73,12 @@ export type JobDetail = {
 };
 
 export type Settings = {
-  serverHost: string; // "127.0.0.1" (Termux en el mismo celular) o IP LAN
+  // Dirección completa del servicio de descargas. Por defecto el
+  // servidor de casa (HTTPS); en Avanzado se puede volver al local
+  // de Termux (http://127.0.0.1:3000) sin código.
+  serverUrl: string;
+  accessCode: string;
+  serverHost: string; // biblioteca local para transmitir a TV
   serverPort: string;
   // URI SAF de la carpeta de música elegida por el usuario.
   musicDirUri: string | null;
