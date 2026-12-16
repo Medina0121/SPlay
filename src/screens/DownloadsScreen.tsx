@@ -1,4 +1,4 @@
-// Descargas: pegar link de Spotify -> job en spo-server (Termux)
+// Descargas: pegar link de Spotify -> job en spo-server remoto
 // con progreso en vivo por SSE y polling de respaldo.
 //
 // Destino (bloque C): track suelto elige colección existente (chips
@@ -16,7 +16,7 @@
 // UI: las líneas del servidor se ignoran y los errores se traducen
 // a lenguaje humano con acción. Al terminar el job se cierran SSE y
 // polling; el job corre en spo-server, así que salir de la pantalla
-// no lo cancela (sin wake locks: si Android duerme Termux, el job
+// no lo cancela (sin wake locks: si Android duerme la app, el job
 // espera a que el proceso despierte). Fuera de la pantalla, el
 // progreso se ve en una notificación Android (services/notifications,
 // con sus límites Expo Go vs APK documentados ahí).
@@ -199,7 +199,7 @@ export const DownloadsScreen = (): React.JSX.Element => {
       setError(
         failed > 0
           ? 'No se pudo descargar ninguna canción. Revisa tu conexión y vuelve a intentarlo en unos minutos.'
-          : 'La descarga no se completó. Revisa que el servicio de descargas siga encendido en Termux y vuelve a intentarlo.',
+          : 'La descarga no se completó. Revisa tu conexión y vuelve a intentarlo en unos minutos.',
       );
       finishDownloadNotification({
         ok: false,
@@ -334,13 +334,17 @@ export const DownloadsScreen = (): React.JSX.Element => {
         setError(
           `Llegaste al límite de descargas por ahora.${err.retryAfter ? ` Vuelve a intentarlo en ${err.retryAfter} segundos.` : ' Vuelve a intentarlo en un rato.'}`,
         );
+      } else if (err instanceof SpoApiError && err.status === 401) {
+        setError(
+          'El código de acceso no es correcto. Revísalo en Ajustes, Descargas, Avanzado.',
+        );
       } else if (err instanceof SpoApiError && err.status === 400) {
         setError(
           'Ese link no es válido. Pega un link de playlist, álbum o canción de Spotify.',
         );
       } else if (err instanceof SpoApiError && err.status === 0) {
         setError(
-          'No hay conexión con el servicio de descargas. Revisa que esté encendido en Termux y que la dirección en Ajustes sea correcta, y vuelve a intentarlo.',
+          'No hay conexión con el servicio de descargas. Revisa tu conexión a internet y vuelve a intentarlo.',
         );
       } else {
         setError('No se pudo empezar la descarga. Vuelve a intentarlo en unos minutos.');
@@ -387,7 +391,7 @@ export const DownloadsScreen = (): React.JSX.Element => {
             ? 'Buscando el servicio de descargas…'
             : serverOnline
               ? 'Servicio de descargas listo'
-              : 'Sin conexión con el servicio de descargas. Enciéndelo en Termux (pnpm start:web) y toca reintentar.'}
+              : 'Sin conexión con el servicio de descargas. Revisa tu conexión y toca reintentar.'}
         </Text>
         <FocusPressable style={styles.refreshBtn} onPress={() => refreshServer()} accessibilityLabel="Reintentar conexión">
           <Ionicons name="refresh" size={16} color={colors.cyan} />

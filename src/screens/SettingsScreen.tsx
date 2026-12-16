@@ -179,7 +179,7 @@ export const SettingsScreen = (): React.JSX.Element => {
       <Text style={styles.help}>
         S!Play reproduce la biblioteca local con letra sincronizada y karaoke.
         Las descargas y la transmisión a TV usan la red local de casa.
-        Versión 1.0.0.
+        Versión 1.1.0.
       </Text>
       <View style={styles.row}>
         <FocusPressable style={styles.primaryBtn} onPress={requestUpdateCheck}>
