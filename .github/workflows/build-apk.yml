@@ -1,5 +1,5 @@
 # APK celular y TV de S!Play. Release firmado con keystore de secretos.
-# Manual: Actions > Build APK > Run workflow > version v1.0.0
+# Manual: Actions > Build APK > Run workflow > version v1.1.0
 # signed=false genera APK debug instalable para probar hoy, sin secretos
 # y sin publicar release. El debug de Expo/RN release? Se compila
 # assembleRelease con firma debug del template para llevar bundle JS;
@@ -9,9 +9,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Versión del release (ej. v1.0.0)'
+        description: 'Versión del release (ej. v1.1.0)'
         required: true
-        default: 'v1.0.0'
+        default: 'v1.1.0'
       signed:
         description: 'Firmado con keystore de secretos y publicar release'
         type: boolean
@@ -151,6 +151,9 @@ jobs:
           mkdir -p out
           cp android/app/build/outputs/apk/release/app-release.apk "out/SPlay-${{ matrix.variant }}.apk"
           unzip -l "out/SPlay-${{ matrix.variant }}.apk" | grep -E 'index.android.bundle|classes.dex'
+          "$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --verbose "out/SPlay-${{ matrix.variant }}.apk"
+          "$ANDROID_HOME/build-tools/37.0.0/zipalign" -c -P 16 4 "out/SPlay-${{ matrix.variant }}.apk"
+          sha256sum "out/SPlay-${{ matrix.variant }}.apk"
           ls -lh out/
       - name: Log de compilación si falla
         if: failure()
