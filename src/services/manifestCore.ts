@@ -759,6 +759,21 @@ export const formatEta = (etaSec: number | null): string | null => {
 
 // errorCode del servidor/operación -> texto humano con acción.
 // Nunca se muestra el código crudo como explicación.
+// Un 401/403 no es "sin conexión": el servidor respondió y rechazó
+// el código. Pasa al probar en Expo Go, cuyo almacenamiento es otro
+// que el del APK: puede migrar la dirección sin el código guardado
+// en la app instalada. La UI debe pedir el código, no culpar la red.
+export type ServerProbeMode = 'legacy' | 'unauthorized' | 'offline';
+export const serverModeForProbe = (
+  status: number | null,
+  online: boolean,
+): ServerProbeMode =>
+  status === 401 || status === 403
+    ? 'unauthorized'
+    : online
+      ? 'legacy'
+      : 'offline';
+
 export const humanError = (errorCode: string | null): string => {
   switch (errorCode) {
     case 'unauthorized':

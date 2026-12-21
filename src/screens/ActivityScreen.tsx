@@ -98,8 +98,10 @@ export const ActivityScreen = (): React.JSX.Element => {
         ? 'Servidor de casa listo: descarga, revisión y reparación de playlists.'
         : ops.serverMode === 'legacy'
           ? 'Servidor de casa en modo clásico: descarga disponible; revisión y reparación llegan con la actualización del servidor.'
-          : ops.serverMode === 'offline'
-            ? 'Sin conexión con el servicio de descargas. Se revisa la conexión y el código en Ajustes.'
+          : ops.serverMode === 'unauthorized'
+            ? 'El servidor respondió, pero falta el código de acceso o no es correcto. Se escribe en Ajustes, Descargas.'
+            : ops.serverMode === 'offline'
+              ? 'Sin conexión con el servicio de descargas. Se revisa la conexión y se reintenta.'
             : 'Buscando el servicio de descargas…';
 
   const percent =

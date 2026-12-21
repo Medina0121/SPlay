@@ -113,14 +113,25 @@ const fetchJson = async (url: string, init?: RequestInit, accessCode?: string): 
   }
 };
 
-export const checkServer = async (baseUrl: string, accessCode?: string): Promise<boolean> => {
+export type ServerCheck = { online: boolean; status: number | null };
+
+export const checkServerDetailed = async (
+  baseUrl: string,
+  accessCode?: string,
+): Promise<ServerCheck> => {
   try {
     await fetchJson(`${baseUrl}/api/jobs`, undefined, accessCode);
-    return true;
-  } catch {
-    return false;
+    return { online: true, status: 200 };
+  } catch (err) {
+    return {
+      online: false,
+      status: err instanceof SpoApiError ? err.status : null,
+    };
   }
 };
+
+export const checkServer = async (baseUrl: string, accessCode?: string): Promise<boolean> =>
+  (await checkServerDetailed(baseUrl, accessCode)).online;
 
 export type CreatedJob = {
   id: string;

@@ -69,11 +69,21 @@ const secureSet = async (
   if (await canUseSecureStore()) {
     if (value === null) {
       await SecureStore.deleteItemAsync(key).catch(() => undefined);
-    } else {
-      await SecureStore.setItemAsync(key, value).catch(() => undefined);
+      await AsyncStorage.removeItem(fallbackKey).catch(() => undefined);
+      return;
     }
-    // La copia en claro no debe sobrevivir a la custodia segura.
-    await AsyncStorage.removeItem(fallbackKey).catch(() => undefined);
+    const stored = await SecureStore.setItemAsync(key, value)
+      .then(async () => (await SecureStore.getItemAsync(key).catch(() => null)) === value)
+      .catch(() => false);
+    if (stored) {
+      // La copia en claro no debe sobrevivir a la custodia segura.
+      await AsyncStorage.removeItem(fallbackKey).catch(() => undefined);
+      return;
+    }
+    // SecureStore dijo estar disponible pero no guardó (pasa en
+    // algunos entornos): respaldo en AsyncStorage antes que perder
+    // el emparejamiento en la migración.
+    await AsyncStorage.setItem(fallbackKey, value).catch(() => undefined);
     return;
   }
   if (value === null) {

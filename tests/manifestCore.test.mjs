@@ -17,6 +17,7 @@ import {
   remapStatMap,
   humanError,
   sanitizeActiveOperation,
+  serverModeForProbe,
 } from '../src/services/manifestCore.ts';
 
 const track = (over = {}) => ({
@@ -181,6 +182,13 @@ test('carpeta segura y remapeo de identidad', () => {
     map,
   );
   assert.deepEqual(stats['song:1'], { count: 5, lastAt: 10 });
+});
+
+test('401 es código rechazado, no sin conexión', () => {
+  assert.equal(serverModeForProbe(401, false), 'unauthorized');
+  assert.equal(serverModeForProbe(403, false), 'unauthorized');
+  assert.equal(serverModeForProbe(200, true), 'legacy');
+  assert.equal(serverModeForProbe(null, false), 'offline');
 });
 
 test('errores humanos y operación saneada', () => {

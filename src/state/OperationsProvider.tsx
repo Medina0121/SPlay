@@ -30,6 +30,7 @@ import {
   serverLyricsStateToLocal,
   matchLocalToRemote,
   sanitizeFolderName,
+  serverModeForProbe,
   upsertPlaylist,
   type ActiveOperation,
   type CareIssue,
@@ -49,6 +50,7 @@ import {
 } from '../services/activity';
 import {
   cancelJob,
+  checkServerDetailed,
   createJob,
   createOperationJob,
   errorCodeOf,
@@ -68,7 +70,13 @@ import {
 } from '../services/notifications';
 import type { JobDetail, JobTrack } from '../types';
 
-export type ServerMode = 'unknown' | 'v2' | 'legacy' | 'offline' | 'unpaired';
+export type ServerMode =
+  | 'unknown'
+  | 'v2'
+  | 'legacy'
+  | 'unauthorized'
+  | 'offline'
+  | 'unpaired';
 
 export type LinkProposal = {
   collectionName: string;
@@ -193,18 +201,24 @@ export const OperationsProvider = ({
           setServerMode('v2');
           return { mode: 'v2', caps };
         }
-        // Sin capabilities: se confirma salud con la ruta clásica.
-        const online = await import('../services/spoApi').then((m) =>
-          m.checkServer(baseUrl, settings.accessCode),
-        );
+        // Sin capabilities (404): servidor viejo. Se confirma salud
+        // con la ruta clásica, distinguiendo código rechazado.
+        const check = await checkServerDetailed(baseUrl, settings.accessCode);
         setCapabilities(null);
-        const mode: ServerMode = online ? 'legacy' : 'offline';
+        const mode: ServerMode = serverModeForProbe(check.status, check.online);
         setServerMode(mode);
         return { mode, caps: null };
-      } catch {
+      } catch (err) {
+        // Capabilities respondió 401/403: hay servidor, falta el
+        // código o no es correcto. No es un problema de conexión.
         setCapabilities(null);
-        setServerMode('offline');
-        return { mode: 'offline', caps: null };
+        const status =
+          err && typeof err === 'object' && 'status' in err
+            ? Number((err as { status: unknown }).status) || null
+            : null;
+        const mode: ServerMode = serverModeForProbe(status, false);
+        setServerMode(mode);
+        return { mode, caps: null };
       }
     },
     [],
@@ -644,7 +658,19 @@ export const OperationsProvider = ({
         (fresh.caps === null || fresh.caps.operations.includes(input.kind));
       if (!useV2 && input.kind !== 'download') {
         setMessage(
-          'El servidor de casa aún no admite revisión de playlists. La descarga clásica sigue disponible desde Actividad.',
+          fresh.mode === 'unauthorized'
+            ? 'Falta el código de acceso o no es correcto. Se escribe en Ajustes, Descargas, y se reintenta.'
+            : fresh.mode === 'legacy'
+              ? 'El servidor de casa aún no admite revisión de playlists. La descarga clásica sigue disponible desde Actividad.'
+              : 'Sin conexión con el servicio de descargas. Se revisa la conexión y se reintenta.',
+        );
+        return;
+      }
+      if (fresh.mode === 'unauthorized' || fresh.mode === 'offline') {
+        setMessage(
+          fresh.mode === 'unauthorized'
+            ? 'Falta el código de acceso o no es correcto. Se escribe en Ajustes, Descargas, y se reintenta.'
+            : 'Sin conexión con el servicio de descargas. Se revisa la conexión y se reintenta.',
         );
         return;
       }
@@ -879,7 +905,11 @@ export const OperationsProvider = ({
           : await refreshCapabilities();
       if (fresh.mode !== 'v2') {
         setMessage(
-          'El servidor de casa aún no admite revisión, así que vincular sin descargar todo no es posible todavía. La descarga clásica a la misma carpeta sigue disponible y no sobrescribe.',
+          fresh.mode === 'unauthorized'
+            ? 'Falta el código de acceso o no es correcto. Se escribe en Ajustes, Descargas, y se reintenta.'
+            : fresh.mode === 'legacy'
+              ? 'El servidor de casa aún no admite revisión, así que vincular sin descargar todo no es posible todavía. La descarga clásica a la misma carpeta sigue disponible y no sobrescribe.'
+              : 'Sin conexión con el servicio de descargas. Se revisa la conexión y se reintenta.',
         );
         return null;
       }

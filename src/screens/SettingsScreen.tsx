@@ -94,8 +94,10 @@ export const SettingsScreen = (): React.JSX.Element => {
       ? 'Servidor de casa listo, con revisión y reparación de playlists.'
       : ops.serverMode === 'legacy'
         ? 'Servidor de casa en modo clásico: descarga sí; revisión y reparación, con su actualización.'
-        : ops.serverMode === 'offline'
-          ? 'Sin conexión con el servidor. Se revisa la conexión y el código de acceso.'
+        : ops.serverMode === 'unauthorized'
+          ? 'El servidor respondió, pero falta el código de acceso o no es correcto. Se escribe abajo.'
+          : ops.serverMode === 'offline'
+            ? 'Sin conexión con el servidor. Se revisa la conexión y se reintenta.'
           : ops.serverMode === 'unpaired'
             ? 'Sin emparejar todavía.'
             : 'Comprobando el servidor…';
@@ -266,6 +268,30 @@ export const SettingsScreen = (): React.JSX.Element => {
         </View>
         {pairingMessage ? <Text style={styles.message}>{pairingMessage}</Text> : null}
 
+        <Text style={styles.fieldLabel}>Código de acceso</Text>
+        <Text style={styles.help}>
+          {paired && !app.settings.accessCode
+            ? 'Este dispositivo conoce el servidor, pero todavía no tiene el código. Pasa al probar en Expo Go: su almacenamiento es distinto al de la app instalada. Se escribe el mismo código y queda guardado aquí.'
+            : 'El mismo código compartido para usar el servidor de casa. La invitación ya lo trae; este campo sirve para corregirlo.'}
+        </Text>
+        <TextInput
+          style={styles.input}
+          value={codeDraft ?? app.settings.accessCode}
+          onChangeText={setCodeDraft}
+          onEndEditing={() => {
+            if (codeDraft !== null) {
+              app.updateSettings({ accessCode: codeDraft.trim() });
+            }
+            setCodeDraft(null);
+          }}
+          secureTextEntry
+          autoCapitalize="none"
+          autoCorrect={false}
+          placeholder="Código compartido"
+          placeholderTextColor={colors.muted}
+          accessibilityLabel="Código de acceso para descargas"
+        />
+
         <View style={styles.row}>
           <FocusPressable
             style={styles.secondaryBtn}
@@ -287,25 +313,6 @@ export const SettingsScreen = (): React.JSX.Element => {
         </View>
         {advancedOpen ? (
           <View style={styles.advanced}>
-            <Text style={styles.fieldLabel}>Código de acceso</Text>
-            <TextInput
-              style={styles.input}
-              value={codeDraft ?? app.settings.accessCode}
-              onChangeText={setCodeDraft}
-              onEndEditing={() => {
-                if (codeDraft !== null) {
-                  app.updateSettings({ accessCode: codeDraft.trim() });
-                }
-                setCodeDraft(null);
-                ops.refreshCapabilities().catch(() => undefined);
-              }}
-              secureTextEntry
-              autoCapitalize="none"
-              autoCorrect={false}
-              placeholder="Código compartido"
-              placeholderTextColor={colors.muted}
-              accessibilityLabel="Código de acceso para descargas"
-            />
             <Text style={styles.help}>
               {localMode
                 ? 'Ahora las descargas usan este dispositivo (Termux), sin código. El emparejamiento de casa se conserva.'
