@@ -26,6 +26,8 @@ import {
   findPlaylistBySource,
   knownTracksPayload,
   localSongId,
+  operationPhaseFromServer,
+  serverLyricsStateToLocal,
   matchLocalToRemote,
   sanitizeFolderName,
   upsertPlaylist,
@@ -117,23 +119,17 @@ export const useOperations = (): OperationsState => {
 
 const TERMINAL = new Set(['done', 'failed', 'error', 'cancelled', 'canceled']);
 
-const phaseFromJob = (job: JobDetail): OperationPhase => {
-  const raw = job.operation?.phase ?? job.status;
-  if (raw === 'queued' || raw === 'pending') return 'queued';
-  if (raw === 'metadata') return 'metadata';
-  if (raw === 'planning' || raw === 'plan') return 'planning';
-  if (raw === 'downloading' || raw === 'running') return 'downloading';
-  if (raw === 'importing') return 'importing';
-  if (raw === 'cancelled' || raw === 'canceled') return 'cancelled';
-  if (raw === 'failed' || raw === 'error') return 'failed';
-  if (raw === 'done') return 'done';
-  return 'downloading';
-};
+// Fases del servidor: queued|metadata|plan|execute|done; el
+// status terminal del job manda sobre la última fase guardada.
+const phaseFromJob = (job: JobDetail): OperationPhase =>
+  operationPhaseFromServer(job.operation?.phase, job.status);
 
 const trackCounts = (job: JobDetail): { total: number; completed: number; failed: number } => {
   const total = job.summary?.total || job.tracks.length;
+  // 'present' = ya estaba en el dispositivo (check/refresh): cuenta
+  // como completada, igual que ok/skipped.
   const completed = job.tracks.filter(
-    (t) => t.status === 'ok' || t.status === 'skipped',
+    (t) => t.status === 'ok' || t.status === 'skipped' || t.status === 'present',
   ).length;
   const failed = job.tracks.filter((t) => t.status === 'failed').length;
   return { total, completed, failed };
@@ -339,13 +335,15 @@ export const OperationsProvider = ({
           lyricsState:
             result && result.lyricsState !== 'unknown'
               ? result.lyricsState
-              : jobTrack.lyricsState === 'synced' ||
-                  jobTrack.lyricsState === 'plain' ||
-                  jobTrack.lyricsState === 'missing'
-                ? jobTrack.lyricsState
-                : jobTrack.lyrics
-                  ? 'synced'
-                  : (prev?.lyricsState ?? 'unknown'),
+              : // Servidor: synced|plain|none|unknown -> missing.
+                (() => {
+                  const fromServer = serverLyricsStateToLocal(
+                    jobTrack.lyricsState,
+                  );
+                  if (fromServer && fromServer !== 'unknown') return fromServer;
+                  if (jobTrack.lyrics) return 'synced' as const;
+                  return prev?.lyricsState ?? 'unknown';
+                })(),
           quality: jobTrack.quality
             ? {
                 bitrateKbps: jobTrack.quality.bitrateKbps ?? null,
@@ -420,7 +418,12 @@ export const OperationsProvider = ({
       cleanupRef.current = null;
       const current = appRef.current;
       const cancelled = job.status === 'cancelled' || job.status === 'canceled';
-      const failedJob = job.status === 'failed' || job.status === 'error';
+      // Parcial honesto del servidor v2: algo se descargó y algo
+      // falló (status failed + OPERATION_PARTIAL). Se importa lo
+      // que llegó y no se reporta como fracaso total.
+      const partialJob = job.errorCode === 'OPERATION_PARTIAL';
+      const failedJob =
+        (job.status === 'failed' || job.status === 'error') && !partialJob;
       let imported: ImportedTrackResult[] = [];
       let importFailed = false;
 
@@ -479,7 +482,9 @@ export const OperationsProvider = ({
           ? 'import-failed'
           : failedJob
             ? (job.errorCode ?? 'unknown')
-            : null;
+            : partialJob
+              ? 'OPERATION_PARTIAL'
+              : null;
       pushHistory({
         clientOperationId: op.clientOperationId,
         kind: op.kind,
@@ -497,7 +502,9 @@ export const OperationsProvider = ({
         setMessage(
           op.kind === 'check'
             ? `Revisión lista: ${playlist?.name ?? op.playlistName}. El detalle está en Cuidado.`
-            : `${playlist?.name ?? op.playlistName} lista en la biblioteca.`,
+            : partialJob
+              ? `${playlist?.name ?? op.playlistName} quedó casi lista: ${counts.failed} canción(es) no se pudieron bajar. El detalle está en Cuidado.`
+              : `${playlist?.name ?? op.playlistName} lista en la biblioteca.`,
         );
         finishDownloadNotification({
           ok: true,
@@ -673,7 +680,6 @@ export const OperationsProvider = ({
                   ? knownTracksPayload(input.playlist, presentFilesFor(input.playlist))
                   : [],
                 actions: input.actions,
-                deviceId: current.deviceId || undefined,
               },
               current.settings.accessCode,
             )
@@ -893,7 +899,6 @@ export const OperationsProvider = ({
             kind: 'check',
             knownTracks: [],
             actions: [],
-            deviceId: current.deviceId || undefined,
           },
           current.settings.accessCode,
         );

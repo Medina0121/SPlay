@@ -145,8 +145,9 @@ test('knownTracks: excluye ids locales y refleja presencia', () => {
   });
   const payload = knownTracksPayload(pl, new Set(['a.opus']));
   assert.equal(payload.length, 2);
-  assert.deepEqual(payload[0], { songId: 'real', audio: 'present', lyrics: 'synced' });
-  assert.deepEqual(payload[1], { songId: 'gone', audio: 'missing', lyrics: 'missing' });
+  // Forma canónica del contrato v2: audio boolean, letra 'none'.
+  assert.deepEqual(payload[0], { songId: 'real', audio: true, lyrics: 'synced' });
+  assert.deepEqual(payload[1], { songId: 'gone', audio: false, lyrics: 'none' });
 });
 
 test('ETA: solo con ritmo medible', () => {

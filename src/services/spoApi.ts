@@ -9,11 +9,18 @@
 //   GET  /api/jobs/:id/files/:name -> audio/.lrc (409 si no terminó;
 //                                  :name puede traer subcarpeta %2F)
 // Contrato v2 (servidor nuevo): GET /api/capabilities y
-// POST /api/jobs {apiVersion:2, url, clientOperationId, operation:
-// {kind, knownTracks, actions, options}} con job.operation/
-// collection/tracks enriquecidos, SSE operation/plan/metadata/
-// track/status/done/error, cancelación y archivos audio/.lrc/
-// .lyrics.txt. Servidor viejo sin capabilities = descarga clásica.
+// POST /api/jobs {apiVersion:2, url, operation:{kind,
+// clientOperationId, knownTracks:[{songId,audio:boolean,
+// lyrics:synced|plain|none}], actions (solo repair),
+// options:{lyrics,includePlainLyrics}}} con job.operation/
+// collection/tracks enriquecidos (files{audio,lyrics,plainLyrics}
+// + alias lyricsFile/plainLyricsFile, lyricsState
+// synced|plain|none|unknown, fases queued|metadata|plan|execute|
+// done), SSE line/track/tracks/collection/metadata (progreso de
+// metadata, no tracks)/operation/plan/status/error/done,
+// cancelación y archivos audio/.lrc/.lyrics.txt. Fixture
+// compartida: tests/fixtures/splay-contract-v2.json.
+// Servidor viejo sin capabilities = descarga clásica.
 // Al terminar, la app importa a la subcarpeta interna de la
 // playlist con staging verificado y respaldo al reemplazar.
 
@@ -26,12 +33,18 @@ import {
   internalPlaylistDirectory,
 } from './library';
 import { parseLrc } from './lrc';
+import {
+  buildOperationBody,
+  serverLyricsStateToLocal,
+  trackFilesOf,
+} from './manifestCore';
 import type {
-  AudioState,
-  LyricsState,
+  KnownTrackPayload,
   OperationKind,
   RepairActionType,
 } from './manifestCore';
+
+export type { KnownTrackPayload };
 
 export class SpoApiError extends Error {
   status: number;
@@ -109,7 +122,15 @@ export const checkServer = async (baseUrl: string, accessCode?: string): Promise
   }
 };
 
-export type CreatedJob = { id: string; status: string; position: number };
+export type CreatedJob = {
+  id: string;
+  status: string;
+  position: number;
+  apiVersion?: number;
+  clientOperationId?: string | null;
+  deduplicated?: boolean;
+  operation?: { kind: string; phase: string } | null;
+};
 
 export const createJob = async (baseUrl: string, url: string, accessCode?: string): Promise<CreatedJob> => {
   const body = (await fetchJson(`${baseUrl}/api/jobs`, {
@@ -162,7 +183,10 @@ export const getCapabilities = async (
       apiVersion: typeof body.apiVersion === 'number' ? body.apiVersion : 1,
       operations: ops.length > 0 ? ops : ['download'],
       cancel: body.cancel === true || features.cancel === true,
-      plainLyrics: features.plainLyrics === true || body.plainLyrics === true,
+      plainLyrics:
+        features.plainLyrics === true ||
+        features.plainLyricsFile === true ||
+        body.plainLyrics === true,
       serverName: typeof body.name === 'string' ? body.name : null,
     };
   } catch (err) {
@@ -173,12 +197,6 @@ export const getCapabilities = async (
   }
 };
 
-export type KnownTrackPayload = {
-  songId: string;
-  audio: AudioState;
-  lyrics: LyricsState;
-};
-
 export type RepairActionPayload = { songId: string; type: RepairActionType };
 
 export type CreateOperationInput = {
@@ -187,7 +205,6 @@ export type CreateOperationInput = {
   kind: OperationKind;
   knownTracks: KnownTrackPayload[];
   actions: RepairActionPayload[];
-  deviceId?: string;
 };
 
 export const createOperationJob = async (
@@ -198,17 +215,7 @@ export const createOperationJob = async (
   const body = (await fetchJson(`${baseUrl}/api/jobs`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      apiVersion: 2,
-      url: input.url,
-      clientOperationId: input.clientOperationId,
-      operation: {
-        kind: input.kind,
-        knownTracks: input.knownTracks,
-        actions: input.actions,
-        options: input.deviceId ? { deviceId: input.deviceId } : {},
-      },
-    }),
+    body: JSON.stringify(buildOperationBody(input)),
   }, accessCode)) as CreatedJob;
   return body;
 };
@@ -281,7 +288,7 @@ export type JobEvent =
   | { type: 'error'; message: string; errorCode?: string | null }
   | { type: 'operation'; operation: { kind?: string; phase?: string } }
   | { type: 'plan'; plan: unknown }
-  | { type: 'metadata'; collection: JobCollection | null; tracks: JobTrack[] | null };
+  | { type: 'metadata'; progress: Record<string, unknown> };
 
 // SSE con XMLHttpRequest (fetch en RN no expone stream de forma
 // fiable). Si la conexión en vivo falla, el llamador cae a polling.
@@ -357,11 +364,10 @@ export const subscribeJobEvents = (
         } else if (eventType === 'plan') {
           onEvent({ type: 'plan', plan: parsed.plan ?? parsed });
         } else if (eventType === 'metadata') {
-          const collection = (parsed.collection ?? null) as JobCollection | null;
-          const tracks = Array.isArray(parsed.tracks)
-            ? (parsed.tracks as JobTrack[])
-            : null;
-          onEvent({ type: 'metadata', collection, tracks });
+          // Progreso de lectura de metadata {step,status,count,…},
+          // no la lista de pistas: eso llega por track/tracks y el
+          // detalle del job. El llamador refresca con polling.
+          onEvent({ type: 'metadata', progress: parsed });
         }
       } catch {
         // Bloque incompleto o no-JSON: se ignora, el polling cubre.
@@ -537,11 +543,11 @@ export const importOperationFiles = async (
       lyricsState: 'unknown',
       errorCode: null,
     };
-    const wantsAudio =
-      track.status === 'ok' && Boolean(track.file);
+    // files{audio,lyrics,plainLyrics} canónico + alias planos.
+    const files = trackFilesOf(track);
+    const wantsAudio = track.status === 'ok' && Boolean(files.audio);
     const wantsLyricsOnly =
-      !wantsAudio &&
-      (Boolean(track.lyricsFile) || Boolean(track.plainLyricsFile));
+      !wantsAudio && (Boolean(files.lyrics) || Boolean(files.plainLyrics));
     if (!wantsAudio && !wantsLyricsOnly) {
       // Pista sin archivo en esta operación (ya estaba, falló o la
       // revisión no pidió bajarla): el manifiesto se actualiza con
@@ -550,18 +556,14 @@ export const importOperationFiles = async (
         ...base,
         status: track.status === 'failed' ? 'failed' : 'no-file',
         errorCode: track.reasonCode ?? (track.status === 'failed' ? 'not-found' : null),
-        lyricsState:
-          track.lyricsState === 'synced' ||
-          track.lyricsState === 'plain' ||
-          track.lyricsState === 'missing'
-            ? track.lyricsState
-            : 'unknown',
+        // Servidor: synced|plain|none|unknown -> interno missing.
+        lyricsState: serverLyricsStateToLocal(track.lyricsState) ?? 'unknown',
       });
       continue;
     }
 
-    const relPath = track.file
-      ? track.file.split('/').filter(Boolean).join('/')
+    const relPath = files.audio
+      ? files.audio.split('/').filter(Boolean).join('/')
       : null;
     const fileName = relPath
       ? safeDecode(relPath.split('/').pop() ?? relPath)
@@ -602,8 +604,8 @@ export const importOperationFiles = async (
     let plainLyricsFileName: string | null = null;
     let lyricsState: ImportedTrackResult['lyricsState'] = 'unknown';
 
-    const lrcRel = track.lyricsFile
-      ? track.lyricsFile.split('/').filter(Boolean).join('/')
+    const lrcRel = files.lyrics
+      ? files.lyrics.split('/').filter(Boolean).join('/')
       : track.lyrics && relPath
         ? relPath.replace(/\.[^.]+$/, '.lrc')
         : null;
@@ -640,8 +642,8 @@ export const importOperationFiles = async (
         // Sin .lrc válido: se intenta la plana, sin tumbar el audio.
       }
     }
-    if (lyricsState !== 'synced' && track.plainLyricsFile) {
-      const plainRel = track.plainLyricsFile.split('/').filter(Boolean).join('/');
+    if (lyricsState !== 'synced' && files.plainLyrics) {
+      const plainRel = files.plainLyrics.split('/').filter(Boolean).join('/');
       const plainName = `${audioBase}.lyrics.txt`;
       try {
         const staging = await downloadToTemp(
@@ -664,11 +666,10 @@ export const importOperationFiles = async (
       }
     }
     if (lyricsState === 'unknown') {
+      const fromServer = serverLyricsStateToLocal(track.lyricsState);
       lyricsState =
-        track.lyricsState === 'synced' ||
-        track.lyricsState === 'plain' ||
-        track.lyricsState === 'missing'
-          ? track.lyricsState
+        fromServer && fromServer !== 'unknown'
+          ? fromServer
           : track.lyrics
             ? 'synced'
             : 'missing';

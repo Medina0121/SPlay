@@ -506,23 +506,136 @@ export const careIssues = (
   return issues;
 };
 
+// ── Contrato API v2 con spo (fixture compartida en tests/) ───────
+// Forma canónica que el servidor valida estricto:
+//   POST /api/jobs {apiVersion:2, url, operation:{kind,
+//   clientOperationId, knownTracks:[{songId, audio:boolean,
+//   lyrics:'synced'|'plain'|'none'}], actions (solo repair),
+//   options:{lyrics, includePlainLyrics}}}
+// El estado interno de la app ('present'/'missing', letra
+// 'missing'/'unknown') se traduce aquí, en un solo sitio.
+
+export type KnownTrackPayload = {
+  songId: string;
+  audio: boolean;
+  lyrics: 'synced' | 'plain' | 'none';
+};
+
+export const MAX_KNOWN_TRACKS = 1000;
+
+const lyricsRank = (lyrics: KnownTrackPayload['lyrics']): number =>
+  lyrics === 'synced' ? 2 : lyrics === 'plain' ? 1 : 0;
+
 // knownTracks para el contrato v2: lo que el dispositivo ya tiene,
 // para que el servidor solo baje lo que falta o se pidió reparar.
+// Sin duplicados por songId (el servidor los rechaza): si el
+// manifiesto repite una canción se queda la mejor copia conocida.
+// Tope del servidor: 1000; por encima se manda lo primero (la
+// playlist fresca del servidor admite 300 por defecto).
 export const knownTracksPayload = (
   playlist: ManifestPlaylist,
   presentFiles: Set<string> | null,
-): { songId: string; audio: AudioState; lyrics: LyricsState }[] =>
-  playlist.tracks
-    .filter((t) => !t.songId.startsWith('local:'))
-    .map((t) => ({
+): KnownTrackPayload[] => {
+  const bySongId = new Map<string, KnownTrackPayload>();
+  for (const t of playlist.tracks) {
+    if (t.songId.startsWith('local:')) continue;
+    const entry: KnownTrackPayload = {
       songId: t.songId,
       audio:
         t.fileName !== null &&
-        (presentFiles === null || presentFiles.has(t.fileName.toLowerCase()))
-          ? ('present' as const)
-          : ('missing' as const),
-      lyrics: t.lyricsState,
-    }));
+        (presentFiles === null || presentFiles.has(t.fileName.toLowerCase())),
+      lyrics:
+        t.lyricsState === 'synced' || t.lyricsState === 'plain'
+          ? t.lyricsState
+          : 'none',
+    };
+    const prev = bySongId.get(t.songId);
+    if (!prev) {
+      bySongId.set(t.songId, entry);
+    } else {
+      bySongId.set(t.songId, {
+        songId: t.songId,
+        audio: prev.audio || entry.audio,
+        lyrics:
+          lyricsRank(entry.lyrics) > lyricsRank(prev.lyrics)
+            ? entry.lyrics
+            : prev.lyrics,
+      });
+    }
+  }
+  return [...bySongId.values()].slice(0, MAX_KNOWN_TRACKS);
+};
+
+export type OperationRequestBody = {
+  apiVersion: 2;
+  url: string;
+  operation: {
+    kind: OperationKind;
+    clientOperationId: string;
+    knownTracks: KnownTrackPayload[];
+    actions?: { type: RepairActionType; songId: string }[];
+    options: { lyrics: boolean; includePlainLyrics: boolean };
+  };
+};
+
+// Cuerpo exacto de POST /api/jobs v2. actions solo viaja en repair
+// (el servidor rechaza acciones fuera de repair) y sin duplicados.
+export const buildOperationBody = (input: {
+  url: string;
+  clientOperationId: string;
+  kind: OperationKind;
+  knownTracks: KnownTrackPayload[];
+  actions: { songId: string; type: RepairActionType }[];
+}): OperationRequestBody => {
+  const seen = new Set<string>();
+  const actions = input.actions.filter((a) => {
+    const key = `${a.type}:${a.songId}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  return {
+    apiVersion: 2,
+    url: input.url,
+    operation: {
+      kind: input.kind,
+      clientOperationId: input.clientOperationId,
+      knownTracks: input.knownTracks.slice(0, MAX_KNOWN_TRACKS),
+      ...(input.kind === 'repair' ? { actions } : {}),
+      options: { lyrics: true, includePlainLyrics: true },
+    },
+  };
+};
+
+// lyricsState del servidor: 'synced'|'plain'|'none'|'unknown'
+// (servidores viejos podían decir 'missing'). Interno: 'missing'
+// es "se sabe que no hay letra"; 'unknown' no afirma nada.
+export const serverLyricsStateToLocal = (
+  value: string | null | undefined,
+): LyricsState | null => {
+  if (value === 'synced' || value === 'plain') return value;
+  if (value === 'none' || value === 'missing') return 'missing';
+  if (value === 'unknown') return 'unknown';
+  return null;
+};
+
+// Archivos entregables de una track del job: forma canónica
+// files{audio,lyrics,plainLyrics} y alias planos
+// file/lyricsFile/plainLyricsFile. Se lee lo que venga.
+export const trackFilesOf = (track: {
+  file?: string | null;
+  lyricsFile?: string | null;
+  plainLyricsFile?: string | null;
+  files?: {
+    audio?: string | null;
+    lyrics?: string | null;
+    plainLyrics?: string | null;
+  } | null;
+}): { audio: string | null; lyrics: string | null; plainLyrics: string | null } => ({
+  audio: track.files?.audio ?? track.file ?? null,
+  lyrics: track.files?.lyrics ?? track.lyricsFile ?? null,
+  plainLyrics: track.files?.plainLyrics ?? track.plainLyricsFile ?? null,
+});
 
 // ── Operación activa e historial ──────────────────────────────────
 
@@ -535,6 +648,30 @@ export type OperationPhase =
   | 'done'
   | 'failed'
   | 'cancelled';
+
+// Fase del servidor (operation.phase: queued|metadata|plan|
+// execute|done) + status del job -> fase interna. El status
+// terminal manda: un job failed/cancelled puede conservar la
+// última fase (execute/done) y no debe leerse como en curso.
+export const operationPhaseFromServer = (
+  phase: string | null | undefined,
+  status: string | null | undefined,
+): OperationPhase => {
+  if (status === 'cancelled' || status === 'canceled') return 'cancelled';
+  if (status === 'failed' || status === 'error') return 'failed';
+  if (status === 'done') return 'done';
+  const raw = phase ?? status;
+  if (raw === 'queued' || raw === 'pending') return 'queued';
+  if (raw === 'metadata') return 'metadata';
+  if (raw === 'planning' || raw === 'plan') return 'planning';
+  if (raw === 'importing') return 'importing';
+  if (raw === 'cancelled' || raw === 'canceled') return 'cancelled';
+  if (raw === 'failed' || raw === 'error') return 'failed';
+  if (raw === 'done') return 'done';
+  // 'execute' (servidor) / 'downloading' / 'running' y cualquier
+  // fase futura desconocida con el job vivo: está trabajando.
+  return 'downloading';
+};
 
 export type ActiveOperation = {
   clientOperationId: string;

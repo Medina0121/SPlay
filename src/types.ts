@@ -35,7 +35,14 @@ export type LyricLine = {
   text: string;
 };
 
-export type JobTrackStatus = 'ok' | 'failed' | 'skipped' | 'pending' | 'downloading';
+export type JobTrackStatus =
+  | 'ok'
+  | 'failed'
+  | 'skipped'
+  | 'pending'
+  | 'planned'
+  | 'present'
+  | 'downloading';
 
 export type JobTrack = {
   songId?: string | null;
@@ -47,6 +54,14 @@ export type JobTrack = {
   lyricsState?: string | null;
   lyricsFile?: string | null;
   plainLyricsFile?: string | null;
+  // Forma canónica v2 de archivos entregables (rutas relativas al
+  // job); lyricsFile/plainLyricsFile son sus alias planos.
+  files?: {
+    audio: string | null;
+    lyrics: string | null;
+    plainLyrics: string | null;
+  } | null;
+  plain?: boolean;
   quality?: { bitrateKbps?: number | null; codec?: string | null } | null;
   reasonCode?: string | null;
   title: string;
@@ -83,6 +98,38 @@ export type JobSummary = {
   withLyrics: number;
   official: number;
   reuploads: number;
+  // Resumen v2 separado del clásico (summary.operation).
+  operation?: OperationResultCounts | null;
+};
+
+// Conteos del plan v2 (operation.plan) y del resultado
+// (operation.result / summary.operation). Fixture compartida:
+// tests/fixtures/splay-contract-v2.json.
+export type OperationPlanCounts = {
+  total: number;
+  download: number;
+  lyrics: number;
+  replaceAudio: number;
+  none: number;
+  new: number;
+  missingAudio: number;
+  missingLyrics: number;
+  plainLyrics: number;
+  upToDate: number;
+};
+
+export type OperationResultCounts = {
+  total: number;
+  planned: number;
+  downloaded: number;
+  lyricsOnly: number;
+  replaced: number;
+  skipped: number;
+  present: number;
+  failed: number;
+  withSyncedLyrics: number;
+  withPlainLyrics: number;
+  withoutLyrics: number;
 };
 
 export type JobDetail = {
@@ -95,11 +142,15 @@ export type JobDetail = {
   error: string | null;
   errorCode?: string | null;
   collection?: JobCollection | null;
+  clientOperationId?: string | null;
+  apiVersion?: number;
   operation?: {
+    // kind: download|check|refresh|repair
     kind: string;
+    // phase: queued|metadata|plan|execute|done
     phase: string;
-    plan?: unknown;
-    result?: unknown;
+    plan?: OperationPlanCounts | null;
+    result?: OperationResultCounts | null;
   } | null;
 };
 
