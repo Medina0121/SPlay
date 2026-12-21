@@ -17,7 +17,24 @@ import {
   useAudioPlayerStatus,
 } from 'expo-audio';
 import type { Collection, Settings, Track } from '../types';
-import { castBaseUrl, defaultSettings, loadSettings, saveSettings, serverBaseUrl } from '../services/settings';
+import {
+  castBaseUrl,
+  defaultSettings,
+  loadDeviceId,
+  loadSettings,
+  savePairing,
+  saveSettings,
+  serverBaseUrl,
+  LOCAL_SERVER_URL,
+} from '../services/settings';
+import { loadManifest, saveManifest } from '../services/manifest';
+import {
+  emptyManifest,
+  remapIdList,
+  remapOffsetMap,
+  remapStatMap,
+  type Manifest,
+} from '../services/manifestCore';
 import { readLyrics, scanLibrary } from '../services/library';
 import { checkServer } from '../services/spoApi';
 import Constants, { AppOwnership, ExecutionEnvironment } from 'expo-constants';
@@ -72,6 +89,11 @@ type AppState = {
   serverOnline: boolean | null;
   refreshServer: () => Promise<void>;
   collections: Collection[];
+  manifest: Manifest;
+  manifestRecovered: 'main' | 'backup' | 'empty';
+  updateManifest: (next: Manifest) => Promise<void>;
+  presentByFolder: Map<string, Set<string>>;
+  deviceId: string;
   totalTracks: number;
   withLyrics: number;
   folderError: string | null;
@@ -146,6 +168,12 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
   const [settings, setSettings] = useState<Settings>(defaultSettings);
   const [serverOnline, setServerOnline] = useState<boolean | null>(null);
   const [collections, setCollections] = useState<Collection[]>([]);
+  const [manifest, setManifest] = useState<Manifest>(() => emptyManifest(0));
+  const [manifestRecovered, setManifestRecovered] =
+    useState<'main' | 'backup' | 'empty'>('empty');
+  const [presentByFolder, setPresentByFolder] =
+    useState<Map<string, Set<string>>>(new Map());
+  const [deviceId, setDeviceId] = useState('');
   const [totalTracks, setTotalTracks] = useState(0);
   const [withLyrics, setWithLyrics] = useState(0);
   const [folderError, setFolderError] = useState<string | null>(null);
@@ -209,6 +237,11 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
   const baseUrl = useMemo(() => serverBaseUrl(settings), [settings]);
   const castUrl = useMemo(() => castBaseUrl(settings), [settings]);
 
+  const manifestRef = useRef<Manifest>(manifest);
+  useEffect(() => {
+    manifestRef.current = manifest;
+  }, [manifest]);
+  const remappedRef = useRef<string>('');
   const scannedForRef = useRef<string | null | undefined>(undefined);
   const rescan = useCallback(async (force = false): Promise<void> => {
     // Al arrancar, settings pasa de null a la carpeta guardada y el
@@ -218,8 +251,39 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
     scannedForRef.current = settings.musicDirUri;
     const timer = setTimeout(() => setScanning(true), 0);
     try {
-      const result = await scanLibrary(settings.musicDirUri);
+      const result = await scanLibrary(settings.musicDirUri, manifestRef.current);
+      // Identidad estable: favoritos/estadísticas/offset que vivían
+      // bajo el id por URI pasan a la clave por canción, una vez por
+      // mapa nuevo y fusionando sin perder datos.
+      const idMap = new Map<string, string>();
+      for (const collection of result.collections) {
+        for (const track of collection.tracks) {
+          if (track.id !== track.legacyId) idMap.set(track.legacyId, track.id);
+        }
+      }
+      const signature = [...idMap.entries()].map(([a, b]) => `${a}>${b}`).join('|');
+      if (signature && signature !== remappedRef.current) {
+        remappedRef.current = signature;
+        setFavorites((prev) => {
+          const next = remapIdList(prev, idMap);
+          if (next.join('|') !== prev.join('|')) {
+            saveFavorites(next).catch(() => undefined);
+          }
+          return next;
+        });
+        setPlayStats((prev) => {
+          const next = remapStatMap(prev, idMap);
+          savePlayStats(next).catch(() => undefined);
+          return next;
+        });
+        setLyricsOffsets((prev) => {
+          const next = remapOffsetMap(prev, idMap);
+          saveLyricsOffsets(next).catch(() => undefined);
+          return next;
+        });
+      }
       setCollections(result.collections);
+      setPresentByFolder(result.presentByFolder);
       setTotalTracks(result.totalTracks);
       setWithLyrics(result.withLyrics);
       setFolderError(result.folderError);
@@ -232,8 +296,18 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
   }, [settings.musicDirUri]);
 
   const refreshServer = useCallback(async (): Promise<void> => {
+    if (!baseUrl) {
+      setServerOnline(false);
+      return;
+    }
     setServerOnline(await checkServer(baseUrl, settings.accessCode));
   }, [baseUrl, settings.accessCode]);
+
+  const updateManifest = useCallback(async (next: Manifest): Promise<void> => {
+    manifestRef.current = next;
+    setManifest(next);
+    await saveManifest(next).catch(() => undefined);
+  }, []);
 
   useEffect(() => {
     let alive = true;
@@ -251,6 +325,13 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
       loadFavorites().then((loaded) => { if (alive) setFavorites(loaded); }),
       loadLyricsOffsets().then((loaded) => { if (alive) setLyricsOffsets(loaded); }),
       loadSettings().then((loaded) => { if (alive) setSettings(loaded); }),
+      loadManifest().then((loaded) => {
+        if (!alive) return;
+        manifestRef.current = loaded.manifest;
+        setManifest(loaded.manifest);
+        setManifestRecovered(loaded.recovered);
+      }),
+      loadDeviceId().then((id) => { if (alive) setDeviceId(id); }),
     ]).then(() => {
       if (alive) setHydrated(true);
     }).catch(() => undefined);
@@ -288,6 +369,19 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
     setSettings((prev) => {
       const nextSettings = { ...prev, ...patch };
       saveSettings(nextSettings).catch(() => undefined);
+      // Dirección/código: custodia segura, no AsyncStorage. El modo
+      // local conserva el emparejamiento guardado para volver.
+      if (
+        (patch.serverUrl !== undefined || patch.accessCode !== undefined) &&
+        nextSettings.serverUrl &&
+        nextSettings.serverUrl !== LOCAL_SERVER_URL
+      ) {
+        savePairing({
+          serverUrl: nextSettings.serverUrl,
+          accessCode: nextSettings.accessCode,
+          migrated: false,
+        }).catch(() => undefined);
+      }
       return nextSettings;
     });
   }, [hydrated]);
@@ -805,6 +899,11 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
     serverOnline,
     refreshServer,
     collections,
+    manifest,
+    manifestRecovered,
+    updateManifest,
+    presentByFolder,
+    deviceId,
     totalTracks,
     withLyrics,
     folderError,
@@ -851,7 +950,8 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
   }), [
     hydrated, retryCurrent, dismissPlayerError,
     settings, updateSettings, baseUrl, castUrl, serverOnline, refreshServer,
-    collections, totalTracks, withLyrics, folderError, scanning, rescan,
+    collections, manifest, manifestRecovered, updateManifest, presentByFolder,
+    deviceId, totalTracks, withLyrics, folderError, scanning, rescan,
     queue, currentIndex, current, shuffle, repeat, playerError,
     playStats, favorites, isFavorite, toggleFavorite, lyricsOffset, lyricsOffsetSource, lyricsOffsetEntry, setLyricsOffset, clearLyricsOffset,
     setSleepMinutes, setSleepEndOfTrack, cancelSleep,

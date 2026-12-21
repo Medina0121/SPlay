@@ -72,3 +72,32 @@ npx tsc --noEmit
 npx expo lint
 npx expo-doctor
 ```
+
+## Playlists vinculadas y emparejamiento (rama mejoras/splay-valy-playlists)
+
+- **Inicio / Actividad / Karaoke / Ajustes.** Pegar el link de una
+  playlist en Actividad la guarda en una subcarpeta interna de la
+  app, sin elegir carpetas. La carpeta externa (SAF) es opcional y
+  solo se lee.
+- **Detalle de playlist**: mosaico 2x2, estado de vínculo, última
+  revisión, Reproducir / Aleatorio / Buscar nuevas, pestañas
+  Canciones y Cuidado. Cuidado lista faltantes, letras ausentes o
+  sin sincronizar, versión incorrecta, calidad baja, canciones
+  quitadas del origen (se conservan), duplicados y solo locales;
+  reparar descarga solo lo pedido y respalda lo que reemplaza.
+- **Vincular una carpeta vieja** compara contra el origen sin
+  descargar ni mover nada: emparejamiento único automático,
+  conflictos a elegir, resumen y confirmación.
+- **Operaciones** (descarga/revisión/buscar nuevas/reparación)
+  contra el contrato spo v2 (`/api/capabilities`); con servidor
+  viejo cae a descarga clásica y lo dice. La operación activa se
+  persiste y se recupera al reabrir la app; Actividad guarda el
+  historial.
+- **Emparejamiento**: la dirección del servidor de casa ya no vive
+  en el código. Un dispositivo emparejado genera una invitación en
+  Ajustes › Descargas y el nuevo la pega; dirección y código se
+  guardan en la custodia segura del dispositivo. Las instalaciones
+  anteriores migran solas desde sus ajustes guardados.
+- **Índice local** versionado con escritura atómica y respaldo: si
+  se daña, se pierde el vínculo, nunca la música.
+- Pruebas del núcleo: `pnpm test` (node --test, sin emulador).

@@ -184,7 +184,7 @@ export const paletteFromPixels = (pixels: Rgb[]): RealPalette | null => {
   const main = hslToHex(domH, Math.min(domS, 0.62), 0.27);
   const deep = hslToHex(accH, Math.min(Math.max(accS, 0.2), 0.58), 0.15);
   return {
-    colors: [main, deep, '#0A0A12'],
+    colors: [main, deep, '#100B10'],
     dominant: hslToHex(domH, domS, 0.5),
     accent: hslToHex(accH, accS, 0.5),
   };

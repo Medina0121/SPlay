@@ -1,7 +1,13 @@
 // Tipos compartidos de S!Play.
 
 export type Track = {
+  // Clave estable: "song:<songId>" si la playlist vinculada conoce
+  // la canción; si no, el id legado por URI. Favoritos, estadísticas
+  // y offset de letra usan esta clave y sobreviven a reemplazos.
   id: string;
+  legacyId: string;
+  songId: string | null;
+  playlistLocalId: string | null;
   title: string;
   artist: string;
   // Carpeta = playlist ("Banda", "Guar", "Descargas", raíz = "Música").
@@ -11,12 +17,17 @@ export type Track = {
   fileName: string;
   // URI del .lrc hermano, si existe.
   lyricsUri: string | null;
-  source: 'carpeta' | 'descargas';
+  // Letra sin sincronizar (.lyrics.txt), si existe.
+  plainLyricsUri: string | null;
+  source: 'carpeta' | 'descargas' | 'interna';
 };
 
 export type Collection = {
   name: string;
   tracks: Track[];
+  // Playlist vinculada del manifiesto que respalda esta colección.
+  playlistLocalId: string | null;
+  folder: string;
 };
 
 export type LyricLine = {
@@ -27,6 +38,17 @@ export type LyricLine = {
 export type JobTrackStatus = 'ok' | 'failed' | 'skipped' | 'pending' | 'downloading';
 
 export type JobTrack = {
+  songId?: string | null;
+  album?: string | null;
+  durationSec?: number | null;
+  action?: string | null;
+  diff?: string | null;
+  localState?: string | null;
+  lyricsState?: string | null;
+  lyricsFile?: string | null;
+  plainLyricsFile?: string | null;
+  quality?: { bitrateKbps?: number | null; codec?: string | null } | null;
+  reasonCode?: string | null;
   title: string;
   artists: string[];
   status: JobTrackStatus | string;
@@ -50,6 +72,8 @@ export type JobCollection = {
   // nombre que se crea en la biblioteca al importar.
   folder: string;
   kind: 'playlist' | 'album' | 'track' | string;
+  spotifyId?: string | null;
+  url?: string | null;
 };
 
 export type JobSummary = {
@@ -69,7 +93,14 @@ export type JobDetail = {
   tracks: JobTrack[];
   summary: JobSummary | null;
   error: string | null;
+  errorCode?: string | null;
   collection?: JobCollection | null;
+  operation?: {
+    kind: string;
+    phase: string;
+    plan?: unknown;
+    result?: unknown;
+  } | null;
 };
 
 export type Settings = {
@@ -84,4 +115,4 @@ export type Settings = {
   musicDirUri: string | null;
 };
 
-export type TabKey = 'musica' | 'descargas' | 'karaoke' | 'ajustes';
+export type TabKey = 'inicio' | 'actividad' | 'karaoke' | 'ajustes';

@@ -439,6 +439,6 @@ export const coverPalette = async (
   return [
     `hsl(${hue}, 72%, 26%)`,
     `hsl(${hue2}, 78%, 16%)`,
-    '#0A0A12',
+    '#100B10',
   ] as const;
 };

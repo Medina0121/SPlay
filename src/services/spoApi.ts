@@ -8,33 +8,62 @@
 //                                  status/done, con replay
 //   GET  /api/jobs/:id/files/:name -> audio/.lrc (409 si no terminó;
 //                                  :name puede traer subcarpeta %2F)
-// Los jobs escriben en server/data/jobs/<id> (playlist/álbum en
-// subcarpeta con su nombre), NO en la carpeta de música: al terminar,
-// la app importa los archivos al destino elegido (colección SAF,
-// carpeta nueva con el nombre original, o Descargas) sin sobrescribir.
+// Contrato v2 (servidor nuevo): GET /api/capabilities y
+// POST /api/jobs {apiVersion:2, url, clientOperationId, operation:
+// {kind, knownTracks, actions, options}} con job.operation/
+// collection/tracks enriquecidos, SSE operation/plan/metadata/
+// track/status/done/error, cancelación y archivos audio/.lrc/
+// .lyrics.txt. Servidor viejo sin capabilities = descarga clásica.
+// Al terminar, la app importa a la subcarpeta interna de la
+// playlist con staging verificado y respaldo al reemplazar.
 
 import { Directory, File, Paths } from 'expo-file-system';
-import {
-  StorageAccessFramework,
-  deleteAsync,
-  getInfoAsync,
-  moveAsync,
-  readAsStringAsync,
-  writeAsStringAsync,
-} from 'expo-file-system/legacy';
+import { deleteAsync, getInfoAsync } from 'expo-file-system/legacy';
 import type { JobCollection, JobDetail, JobTrack } from '../types';
-import { downloadsDirectory } from './library';
+import {
+  downloadsDirectory,
+  internalLibraryDirectory,
+  internalPlaylistDirectory,
+} from './library';
+import { parseLrc } from './lrc';
+import type {
+  AudioState,
+  LyricsState,
+  OperationKind,
+  RepairActionType,
+} from './manifestCore';
 
 export class SpoApiError extends Error {
   status: number;
   retryAfter: string | null;
+  errorCode: string | null;
 
-  constructor(message: string, status: number, retryAfter: string | null = null) {
+  constructor(
+    message: string,
+    status: number,
+    retryAfter: string | null = null,
+    errorCode: string | null = null,
+  ) {
     super(message);
     this.status = status;
     this.retryAfter = retryAfter;
+    this.errorCode = errorCode;
   }
 }
+
+// Traduce un fallo HTTP/red a errorCode estable para la UI y el
+// historial. El mensaje técnico del servidor no se muestra.
+export const errorCodeOf = (err: unknown): string => {
+  if (err instanceof SpoApiError) {
+    if (err.errorCode) return err.errorCode;
+    if (err.status === 401 || err.status === 403) return 'unauthorized';
+    if (err.status === 429) return 'rate-limited';
+    if (err.status === 400) return 'invalid-url';
+    if (err.status === 404) return 'not-found';
+    if (err.status === 0) return 'offline';
+  }
+  return 'unknown';
+};
 
 const TIMEOUT_MS = 8000;
 
@@ -47,12 +76,16 @@ const fetchJson = async (url: string, init?: RequestInit, accessCode?: string): 
   const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
   try {
     const res = await fetch(url, { ...init, headers: { ...authHeaders(accessCode), ...(init?.headers as Record<string,string> | undefined) }, signal: controller.signal });
-    const body = (await res.json().catch(() => null)) as { error?: string } | null;
+    const body = (await res.json().catch(() => null)) as {
+      error?: string;
+      errorCode?: string;
+    } | null;
     if (!res.ok) {
       throw new SpoApiError(
         body?.error ?? `El servidor respondió ${res.status}.`,
         res.status,
         res.headers.get('Retry-After'),
+        body?.errorCode ?? null,
       );
     }
     return body;
@@ -90,6 +123,113 @@ export const createJob = async (baseUrl: string, url: string, accessCode?: strin
 export const getJob = async (baseUrl: string, id: string, accessCode?: string): Promise<JobDetail> =>
   (await fetchJson(`${baseUrl}/api/jobs/${id}`, undefined, accessCode)) as JobDetail;
 
+// ── Contrato v2 (servidor nuevo) con fallback clásico ─────────────
+// GET /api/capabilities dice si el servidor admite operaciones
+// check/refresh/repair. Servidor viejo (404) = solo descarga
+// clásica; la app lo dice y no finge revisión.
+
+export type Capabilities = {
+  apiVersion: number;
+  operations: OperationKind[];
+  cancel: boolean;
+  plainLyrics: boolean;
+  serverName: string | null;
+};
+
+export const getCapabilities = async (
+  baseUrl: string,
+  accessCode?: string,
+): Promise<Capabilities | null> => {
+  if (!baseUrl) return null;
+  try {
+    const body = (await fetchJson(
+      `${baseUrl}/api/capabilities`,
+      undefined,
+      accessCode,
+    )) as Record<string, unknown> | null;
+    if (!body || typeof body !== 'object') return null;
+    const ops = Array.isArray(body.operations)
+      ? (body.operations.filter(
+          (o): o is OperationKind =>
+            o === 'download' || o === 'check' || o === 'refresh' || o === 'repair',
+        ) as OperationKind[])
+      : [];
+    const features =
+      body.features && typeof body.features === 'object'
+        ? (body.features as Record<string, unknown>)
+        : {};
+    return {
+      apiVersion: typeof body.apiVersion === 'number' ? body.apiVersion : 1,
+      operations: ops.length > 0 ? ops : ['download'],
+      cancel: body.cancel === true || features.cancel === true,
+      plainLyrics: features.plainLyrics === true || body.plainLyrics === true,
+      serverName: typeof body.name === 'string' ? body.name : null,
+    };
+  } catch (err) {
+    // 404 = servidor viejo sin v2. Otro error (401/red) se propaga
+    // como null también, pero checkServer distingue salud aparte.
+    if (err instanceof SpoApiError && err.status === 404) return null;
+    throw err;
+  }
+};
+
+export type KnownTrackPayload = {
+  songId: string;
+  audio: AudioState;
+  lyrics: LyricsState;
+};
+
+export type RepairActionPayload = { songId: string; type: RepairActionType };
+
+export type CreateOperationInput = {
+  url: string;
+  clientOperationId: string;
+  kind: OperationKind;
+  knownTracks: KnownTrackPayload[];
+  actions: RepairActionPayload[];
+  deviceId?: string;
+};
+
+export const createOperationJob = async (
+  baseUrl: string,
+  input: CreateOperationInput,
+  accessCode?: string,
+): Promise<CreatedJob> => {
+  const body = (await fetchJson(`${baseUrl}/api/jobs`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      apiVersion: 2,
+      url: input.url,
+      clientOperationId: input.clientOperationId,
+      operation: {
+        kind: input.kind,
+        knownTracks: input.knownTracks,
+        actions: input.actions,
+        options: input.deviceId ? { deviceId: input.deviceId } : {},
+      },
+    }),
+  }, accessCode)) as CreatedJob;
+  return body;
+};
+
+export const cancelJob = async (
+  baseUrl: string,
+  id: string,
+  accessCode?: string,
+): Promise<boolean> => {
+  try {
+    await fetchJson(
+      `${baseUrl}/api/jobs/${id}/cancel`,
+      { method: 'POST' },
+      accessCode,
+    );
+    return true;
+  } catch {
+    return false;
+  }
+};
+
 // Tipo de link de Spotify pegado, para decidir la UI de destino:
 // track suelto elige colección; playlist/álbum va a carpeta con su
 // nombre original. Acepta intl-xx y URI spotify:tipo:id.
@@ -104,6 +244,21 @@ export const parseSpotifyKind = (input: string): SpotifyKind | null => {
       text,
     );
   return match ? (match[1].toLowerCase() as SpotifyKind) : null;
+};
+
+export type SpotifyRef = { kind: SpotifyKind; spotifyId: string };
+
+export const parseSpotifyRef = (input: string): SpotifyRef | null => {
+  const text = input.trim();
+  const uri = /^spotify:(track|playlist|album):([A-Za-z0-9]+)$/i.exec(text);
+  if (uri) return { kind: uri[1].toLowerCase() as SpotifyKind, spotifyId: uri[2] };
+  const match =
+    /open\.spotify\.com\/(?:intl-[a-z]{2}(?:-[a-z]{2})?\/)?(track|playlist|album)\/([A-Za-z0-9]+)/i.exec(
+      text,
+    );
+  return match
+    ? { kind: match[1].toLowerCase() as SpotifyKind, spotifyId: match[2] }
+    : null;
 };
 
 // decodeURIComponent que nunca truena: nombres con % suelto (p. ej.
@@ -123,7 +278,10 @@ export type JobEvent =
   | { type: 'collection'; collection: JobCollection }
   | { type: 'status'; status: string }
   | { type: 'done'; status: string }
-  | { type: 'error'; message: string };
+  | { type: 'error'; message: string; errorCode?: string | null }
+  | { type: 'operation'; operation: { kind?: string; phase?: string } }
+  | { type: 'plan'; plan: unknown }
+  | { type: 'metadata'; collection: JobCollection | null; tracks: JobTrack[] | null };
 
 // SSE con XMLHttpRequest (fetch en RN no expone stream de forma
 // fiable). Si la conexión en vivo falla, el llamador cae a polling.
@@ -184,7 +342,26 @@ export const subscribeJobEvents = (
         } else if (eventType === 'done') {
           onEvent({ type: 'done', status: String(parsed.status ?? 'done') });
         } else if (eventType === 'error') {
-          onEvent({ type: 'error', message: String(parsed.error ?? 'Error del job.') });
+          onEvent({
+            type: 'error',
+            message: String(parsed.error ?? 'Error del job.'),
+            errorCode:
+              typeof parsed.errorCode === 'string' ? parsed.errorCode : null,
+          });
+        } else if (eventType === 'operation') {
+          const operation = (parsed.operation ?? parsed) as {
+            kind?: string;
+            phase?: string;
+          };
+          onEvent({ type: 'operation', operation });
+        } else if (eventType === 'plan') {
+          onEvent({ type: 'plan', plan: parsed.plan ?? parsed });
+        } else if (eventType === 'metadata') {
+          const collection = (parsed.collection ?? null) as JobCollection | null;
+          const tracks = Array.isArray(parsed.tracks)
+            ? (parsed.tracks as JobTrack[])
+            : null;
+          onEvent({ type: 'metadata', collection, tracks });
         }
       } catch {
         // Bloque incompleto o no-JSON: se ignora, el polling cubre.
@@ -217,113 +394,18 @@ export const subscribeJobEvents = (
   };
 };
 
-// ── Destino de importación ──────────────────────────────────────────
-// La pantalla lo resuelve desde el contexto (collections + settings,
-// sin tocar el estado): track suelto -> colección elegida o
-// Descargas; playlist/álbum -> subcarpeta con el nombre original
-// dentro de la carpeta de música SAF, o Descargas si no hay SAF.
-export type ImportDestination =
-  | { kind: 'descargas'; label: string }
-  | { kind: 'saf'; label: string; dirUri: string }
-  | { kind: 'saf-collection'; label: string; musicDirUri: string };
-
-export type ImportResult = {
-  imported: number;
-  // Ya existía un archivo con ese nombre: no se sobrescribe nada.
-  skipped: number;
-  failed: number;
-  destinationLabel: string;
-};
-
-// URI SAF de la carpeta que contiene una pista de la biblioteca:
-// content://…/document/primary%3AMusic%2FSpotify%2FBanda%2Fx.opus
-// -> …/document/primary%3AMusic%2FSpotify%2FBanda (documento carpeta,
-// válido para createFileAsync/readDirectoryAsync con el permiso ya
-// concedido sobre el árbol). Null si la URI no tiene esa forma.
-export const safParentDirUri = (trackUri: string): string | null => {
-  if (!trackUri.startsWith('content://')) return null;
-  const marker = '/document/';
-  const at = trackUri.indexOf(marker);
-  if (at < 0) return null;
-  const docId = trackUri.slice(at + marker.length);
-  const lastSep = docId.lastIndexOf('%2F');
-  if (lastSep <= 0) return null;
-  return `${trackUri.slice(0, at + marker.length)}${docId.slice(0, lastSep)}`;
-};
-
-// Nombre visible desde una URI SAF (último segmento, decodificado
-// sin tronar con % sueltos).
-const nameFromSafUri = (uri: string): string => {
-  const decoded = safeDecode(uri);
-  const tail = decoded.split('/').filter(Boolean).pop() ?? decoded;
-  return tail.includes(':') ? (tail.split(':').pop() ?? tail) : tail;
-};
-
-// SAF createFileAsync con mime "correcto" puede renombrar al crear
-// (audio/ogg -> "x.opus.ogg", text/plain -> "x.lrc.txt") y romper el
-// par audio/.lrc que busca la biblioteca. Octet-stream conserva el
-// nombre exacto; los reproductores usan la extensión.
+// ── Importación: staging verificado ───────────────────────────────
+// Todo archivo baja primero a temporal en caché y se verifica
+// tamaño antes de tocar el destino: un archivo a medias nunca
+// entra a la biblioteca. El destino normal es la subcarpeta interna
+// de la playlist (sin SAF); la carpeta externa elegida se lee y se
+// vincula, pero no se escribe en ella desde la app.
 
 // Topes de importación: un audio real de spo pesa unos MB; algo de
 // cientos de MB o 0 bytes es error del servidor, no una canción.
 const MAX_AUDIO_BYTES = 250 * 1024 * 1024;
 const MAX_LRC_BYTES = 2 * 1024 * 1024;
 const DOWNLOAD_TIMEOUT_MS = 120_000;
-
-type ResolvedTarget =
-  | { type: 'local'; dir: Directory; label: string }
-  | { type: 'saf'; dirUri: string; label: string };
-
-const resolveTarget = async (
-  job: JobDetail,
-  destination: ImportDestination,
-): Promise<ResolvedTarget> => {
-  if (destination.kind === 'saf') {
-    return { type: 'saf', dirUri: destination.dirUri, label: destination.label };
-  }
-  if (destination.kind === 'saf-collection') {
-    const folder = job.collection?.folder?.trim();
-    if (folder) {
-      // Reusar la subcarpeta si ya existe (misma playlist otra vez),
-      // crearla con el nombre original saneado si no.
-      const entries = await StorageAccessFramework.readDirectoryAsync(
-        destination.musicDirUri,
-      );
-      const existing = entries.find(
-        (uri) => nameFromSafUri(uri).toLowerCase() === folder.toLowerCase(),
-      );
-      const dirUri =
-        existing ??
-        (await StorageAccessFramework.makeDirectoryAsync(
-          destination.musicDirUri,
-          folder,
-        ));
-      return { type: 'saf', dirUri, label: job.collection?.name ?? folder };
-    }
-    // Sin nombre de colección del servidor: no se inventa carpeta.
-  }
-  const dir = downloadsDirectory();
-  if (!dir.exists) dir.create({ intermediates: true });
-  return { type: 'local', dir, label: 'Descargas' };
-};
-
-const existingNames = async (target: ResolvedTarget): Promise<Set<string>> => {
-  const names = new Set<string>();
-  try {
-    if (target.type === 'local') {
-      for (const entry of target.dir.list()) names.add(entry.name.toLowerCase());
-    } else {
-      const entries = await StorageAccessFramework.readDirectoryAsync(target.dirUri);
-      for (const uri of entries) names.add(nameFromSafUri(uri).toLowerCase());
-    }
-  } catch {
-    // Sin listado no se puede garantizar no-sobrescribir en SAF:
-    // createFileAsync en Android crea "nombre (1)" si choca, así que
-    // aun así no se pisa el original. En local, moveAsync sin destino
-    // existente se verifica abajo con exists.
-  }
-  return names;
-};
 
 // Descarga a temporal en caché con timeout y valida tamaño antes de
 // tocar el destino: un archivo a medias nunca entra a la biblioteca.
@@ -361,87 +443,245 @@ const downloadToTemp = async (
   }
 };
 
-const placeFile = async (
-  temp: File,
-  target: ResolvedTarget,
-  fileName: string,
-): Promise<void> => {
-  if (target.type === 'local') {
-    const dest = new File(target.dir, fileName);
-    if (dest.exists) throw new Error('ya existe');
-    await moveAsync({ from: temp.uri, to: dest.uri });
-    return;
-  }
-  // SAF: no hay move desde file:// a content://; se copia en base64.
-  // Un opus de spo pesa unos MB: base64 en memoria es aceptable y el
-  // tope de tamaño ya se validó antes de leer.
-  const base64 = await readAsStringAsync(temp.uri, { encoding: 'base64' });
-  const createdUri = await StorageAccessFramework.createFileAsync(
-    target.dirUri,
-    fileName,
-    'application/octet-stream',
-  );
-  await writeAsStringAsync(createdUri, base64, { encoding: 'base64' });
-  await deleteAsync(temp.uri, { idempotent: true }).catch(() => undefined);
+// ── Importación exacta de una operación v2/clásica ────────────────
+// Cada pista baja a staging, se verifica (tamaño; .lrc parseable;
+// .lyrics.txt no vacío) y solo entonces entra a su destino exacto:
+// la subcarpeta interna de su playlist. Reemplazo (repair /
+// replace-audio / letra nueva): el archivo anterior se aparta a
+// .bak-<fecha> y si algo falla a mitad se restaura. Nada se pisa
+// sin respaldo y ningún fallo deja la canción peor que antes.
+
+export type ImportedTrackResult = {
+  songId: string | null;
+  title: string;
+  status: 'imported' | 'replaced' | 'skipped-existing' | 'failed' | 'no-file';
+  fileName: string | null;
+  lyricsFileName: string | null;
+  plainLyricsFileName: string | null;
+  lyricsState: 'synced' | 'plain' | 'missing' | 'unknown';
+  errorCode: string | null;
 };
 
-// Importa los archivos terminados del job al destino elegido (audio
-// + .lrc hermano junto a él). Nunca sobrescribe: si el nombre ya
-// existe en el destino, la pista se omite y se cuenta en skipped.
-export const importJobFiles = async (
+export type ExactImportOptions = {
+  // Carpeta interna destino (playlist). Sin ella, Descargas sueltas.
+  folder: string | null;
+  // songIds (o títulos) cuyo audio debe reemplazar el existente.
+  replaceSongIds: Set<string>;
+  // Permitir reemplazar letra existente (repair de letra).
+  replaceLyrics: boolean;
+};
+
+const verifyLyricsFile = async (file: File, kind: 'lrc' | 'plain'): Promise<boolean> => {
+  try {
+    const text = await file.text();
+    if (!text.trim()) return false;
+    if (kind === 'plain') return true;
+    return parseLrc(text).length > 0;
+  } catch {
+    return false;
+  }
+};
+
+// Coloca staging en destino con respaldo/restauración (solo local).
+const placeWithBackup = async (
+  staging: File,
+  dir: Directory,
+  fileName: string,
+  replace: boolean,
+): Promise<'imported' | 'replaced' | 'skipped-existing'> => {
+  const dest = new File(dir, fileName);
+  if (dest.exists && !replace) return 'skipped-existing';
+  let backup: File | null = null;
+  if (dest.exists && replace) {
+    backup = new File(dir, `${fileName}.bak-${Date.now()}`);
+    await dest.copy(backup);
+  }
+  try {
+    await staging.move(dest, { overwrite: true });
+    if (!dest.exists || dest.size <= 0) throw new Error('destino vacío');
+    return backup ? 'replaced' : 'imported';
+  } catch (err) {
+    // Restauración: el anterior vuelve a su sitio.
+    if (backup?.exists) {
+      await backup.move(dest, { overwrite: true }).catch(() => undefined);
+    }
+    throw err;
+  }
+};
+
+export const importOperationFiles = async (
   baseUrl: string,
   job: JobDetail,
-  destination: ImportDestination = { kind: 'descargas', label: 'Descargas' },
+  options: ExactImportOptions,
   accessCode?: string,
-): Promise<ImportResult> => {
-  const target = await resolveTarget(job, destination);
-  const existing = await existingNames(target);
-  const result: ImportResult = {
-    imported: 0,
-    skipped: 0,
-    failed: 0,
-    destinationLabel: target.label,
-  };
+): Promise<ImportedTrackResult[]> => {
+  const results: ImportedTrackResult[] = [];
+  let dir: Directory;
+  if (options.folder) {
+    const root = internalLibraryDirectory();
+    if (!root.exists) root.create({ intermediates: true });
+    dir = internalPlaylistDirectory(options.folder);
+  } else {
+    dir = downloadsDirectory();
+  }
+  if (!dir.exists) dir.create({ intermediates: true });
 
   for (const track of job.tracks) {
-    if (track.status !== 'ok' || !track.file) continue;
-    // track.file puede traer subcarpeta de la colección; en el destino
-    // el archivo va plano dentro de su carpeta (la elegida o la nueva).
-    const relPath = track.file.split('/').filter(Boolean).join('/');
-    const fileName = safeDecode(relPath.split('/').pop() ?? relPath);
-    if (!fileName || existing.has(fileName.toLowerCase())) {
-      result.skipped += 1;
+    const base: ImportedTrackResult = {
+      songId: track.songId ?? null,
+      title: track.title,
+      status: 'no-file',
+      fileName: null,
+      lyricsFileName: null,
+      plainLyricsFileName: null,
+      lyricsState: 'unknown',
+      errorCode: null,
+    };
+    const wantsAudio =
+      track.status === 'ok' && Boolean(track.file);
+    const wantsLyricsOnly =
+      !wantsAudio &&
+      (Boolean(track.lyricsFile) || Boolean(track.plainLyricsFile));
+    if (!wantsAudio && !wantsLyricsOnly) {
+      // Pista sin archivo en esta operación (ya estaba, falló o la
+      // revisión no pidió bajarla): el manifiesto se actualiza con
+      // el diff, no con un archivo inventado.
+      results.push({
+        ...base,
+        status: track.status === 'failed' ? 'failed' : 'no-file',
+        errorCode: track.reasonCode ?? (track.status === 'failed' ? 'not-found' : null),
+        lyricsState:
+          track.lyricsState === 'synced' ||
+          track.lyricsState === 'plain' ||
+          track.lyricsState === 'missing'
+            ? track.lyricsState
+            : 'unknown',
+      });
       continue;
     }
-    const fileUrl = `${baseUrl}/api/jobs/${job.id}/files/${encodeURIComponent(relPath)}`;
-    try {
-      const temp = await downloadToTemp(fileUrl, fileName, MAX_AUDIO_BYTES, accessCode);
-      await placeFile(temp, target, fileName);
-    } catch {
-      // Una pista que no baja no debe tumbar la importación entera.
-      result.failed += 1;
-      continue;
-    }
-    existing.add(fileName.toLowerCase());
-    result.imported += 1;
 
-    if (track.lyrics) {
-      const lrcName = fileName.replace(/\.[^.]+$/, '.lrc');
-      if (existing.has(lrcName.toLowerCase())) continue;
-      const lrcRel = relPath.replace(/\.[^.]+$/, '.lrc');
+    const relPath = track.file
+      ? track.file.split('/').filter(Boolean).join('/')
+      : null;
+    const fileName = relPath
+      ? safeDecode(relPath.split('/').pop() ?? relPath)
+      : null;
+    const replaceAudio =
+      (track.songId ? options.replaceSongIds.has(track.songId) : false) ||
+      track.action === 'replace-audio';
+    let audioStatus: ImportedTrackResult['status'] = 'no-file';
+    let placedFileName: string | null = null;
+
+    if (wantsAudio && relPath && fileName) {
       try {
-        const temp = await downloadToTemp(
+        const staging = await downloadToTemp(
+          `${baseUrl}/api/jobs/${job.id}/files/${encodeURIComponent(relPath)}`,
+          fileName,
+          MAX_AUDIO_BYTES,
+          accessCode,
+        );
+        audioStatus = await placeWithBackup(staging, dir, fileName, replaceAudio);
+        placedFileName = fileName;
+        if (audioStatus === 'skipped-existing') {
+          await deleteAsync(staging.uri, { idempotent: true }).catch(
+            () => undefined,
+          );
+        }
+      } catch {
+        results.push({ ...base, status: 'failed', errorCode: 'import-failed' });
+        continue;
+      }
+    }
+
+    // Letra: sincronizada primero; plana como respaldo visible.
+    const audioBase = (placedFileName ?? fileName ?? track.title).replace(
+      /\.[^.]+$/,
+      '',
+    );
+    let lyricsFileName: string | null = null;
+    let plainLyricsFileName: string | null = null;
+    let lyricsState: ImportedTrackResult['lyricsState'] = 'unknown';
+
+    const lrcRel = track.lyricsFile
+      ? track.lyricsFile.split('/').filter(Boolean).join('/')
+      : track.lyrics && relPath
+        ? relPath.replace(/\.[^.]+$/, '.lrc')
+        : null;
+    if (lrcRel) {
+      const lrcName = `${audioBase}.lrc`;
+      try {
+        const staging = await downloadToTemp(
           `${baseUrl}/api/jobs/${job.id}/files/${encodeURIComponent(lrcRel)}`,
           lrcName,
           MAX_LRC_BYTES,
           accessCode,
         );
-        await placeFile(temp, target, lrcName);
-        existing.add(lrcName.toLowerCase());
+        if (await verifyLyricsFile(staging, 'lrc')) {
+          const placed = await placeWithBackup(
+            staging,
+            dir,
+            lrcName,
+            options.replaceLyrics,
+          );
+          if (placed !== 'skipped-existing') lyricsFileName = lrcName;
+          else {
+            lyricsFileName = lrcName;
+            await deleteAsync(staging.uri, { idempotent: true }).catch(
+              () => undefined,
+            );
+          }
+          lyricsState = 'synced';
+        } else {
+          await deleteAsync(staging.uri, { idempotent: true }).catch(
+            () => undefined,
+          );
+        }
       } catch {
-        // Sin .lrc válido en el servidor: la pista queda sin letra.
+        // Sin .lrc válido: se intenta la plana, sin tumbar el audio.
       }
     }
+    if (lyricsState !== 'synced' && track.plainLyricsFile) {
+      const plainRel = track.plainLyricsFile.split('/').filter(Boolean).join('/');
+      const plainName = `${audioBase}.lyrics.txt`;
+      try {
+        const staging = await downloadToTemp(
+          `${baseUrl}/api/jobs/${job.id}/files/${encodeURIComponent(plainRel)}`,
+          plainName,
+          MAX_LRC_BYTES,
+          accessCode,
+        );
+        if (await verifyLyricsFile(staging, 'plain')) {
+          await placeWithBackup(staging, dir, plainName, options.replaceLyrics);
+          plainLyricsFileName = plainName;
+          lyricsState = 'plain';
+        } else {
+          await deleteAsync(staging.uri, { idempotent: true }).catch(
+            () => undefined,
+          );
+        }
+      } catch {
+        // Sin letra plana tampoco: queda marcada faltante.
+      }
+    }
+    if (lyricsState === 'unknown') {
+      lyricsState =
+        track.lyricsState === 'synced' ||
+        track.lyricsState === 'plain' ||
+        track.lyricsState === 'missing'
+          ? track.lyricsState
+          : track.lyrics
+            ? 'synced'
+            : 'missing';
+    }
+
+    results.push({
+      ...base,
+      status: wantsAudio ? audioStatus : 'imported',
+      fileName: placedFileName,
+      lyricsFileName,
+      plainLyricsFileName,
+      lyricsState,
+    });
   }
-  return result;
+  return results;
 };

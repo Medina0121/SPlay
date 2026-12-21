@@ -7,7 +7,7 @@
 // diagonal) cuya cintura atraviesa un triangulo "play" cian con esquinas
 // redondeadas, separado de la S por un contorno fino del color de fondo. Sin
 // degradados, sin brillos, sin nota musical: solo la S y el play.
-// Colores de src/theme.ts: fondo #0A0A12, acento #FF2E88, cian #22D3EE.
+// Colores de src/theme.ts: fondo #100B10, acento #FF2E88, cian #22D3EE.
 // Todo se dibuja con distancias con signo (SDF), asi los bordes salen
 // suavizados a cualquier tamano sin librerias de imagen.
 import { deflateSync } from "node:zlib";
@@ -72,7 +72,7 @@ const encodePng = (width, height, pixel) => {
 };
 
 // ---------- Geometria (distancias con signo, en pixeles) ----------
-const FONDO = [10, 10, 18]; // #0A0A12
+const FONDO = [16, 11, 16]; // #100B10
 const MAGENTA = [255, 46, 136]; // #FF2E88
 const CIAN = [34, 211, 238]; // #22D3EE
 const BLANCO = [255, 255, 255];
@@ -317,7 +317,7 @@ const generar = (nombre, width, height, elementos, fondo) => {
 generar("icon.png", 1024, 1024, marca(512, 512, 452, false), FONDO);
 
 // Adaptativo: solo la marca, transparente y dentro de la zona segura
-// (el fondo #0A0A12 lo declara app.json); Android recorta en circulo.
+// (el fondo #100B10 lo declara app.json); Android recorta en circulo.
 generar("adaptive-icon.png", 1024, 1024, marca(512, 512, 380, true), null);
 
 // Splash: marca centrada y wordmark debajo

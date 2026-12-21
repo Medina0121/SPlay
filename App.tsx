@@ -18,7 +18,8 @@ import type { TabKey } from './src/types';
 import { AppProvider, useApp } from './src/state/AppProvider';
 import { runBackHandlers } from './src/state/backHandler';
 import { MusicScreen } from './src/screens/MusicScreen';
-import { DownloadsScreen } from './src/screens/DownloadsScreen';
+import { ActivityScreen } from './src/screens/ActivityScreen';
+import { OperationsProvider } from './src/state/OperationsProvider';
 import { KaraokeScreen } from './src/screens/KaraokeScreen';
 import { SettingsScreen } from './src/screens/SettingsScreen';
 import { PlayerScreen } from './src/screens/PlayerScreen';
@@ -29,18 +30,18 @@ import { accentFill, FocusPressable } from './src/components/ui';
 type IconName = React.ComponentProps<typeof Ionicons>['name'];
 
 const TABS: { key: TabKey; label: string; icon: IconName }[] = [
-  { key: 'musica', label: 'Música', icon: 'musical-notes' },
-  { key: 'descargas', label: 'Descargas', icon: 'download' },
+  { key: 'inicio', label: 'Inicio', icon: 'albums' },
+  { key: 'actividad', label: 'Actividad', icon: 'pulse' },
   { key: 'karaoke', label: 'Karaoke', icon: 'mic' },
   { key: 'ajustes', label: 'Ajustes', icon: 'settings-outline' },
 ];
 
 const Shell = (): React.JSX.Element => {
   const { hydrated, current } = useApp();
-  const [tab, setTab] = useState<TabKey>('musica');
+  const [tab, setTab] = useState<TabKey>('inicio');
   const [playerOpen, setPlayerOpen] = useState(false);
   const [karaokeFull, setKaraokeFull] = useState(false);
-  const [downloadsVisited, setDownloadsVisited] = useState(false);
+  const [activityVisited, setActivityVisited] = useState(false);
   // Foco TV: al arrancar y al cerrar un overlay se pide foco
   // preferido una vez (pestaña activa o mini-reproductor según
   // desde dónde se abrió) y se suelta en cuanto el foco llega,
@@ -88,8 +89,8 @@ const Shell = (): React.JSX.Element => {
         closePlayer();
         return true;
       }
-      if (tab !== 'musica') {
-        setTab('musica');
+      if (tab !== 'inicio') {
+        setTab('inicio');
         return true;
       }
       return false;
@@ -119,28 +120,28 @@ const Shell = (): React.JSX.Element => {
     );
   }
 
-  // Descargas queda montada tras la primera visita: cambiar de
-  // pestaña no debe matar el SSE/polling de un job en curso. Y el
-  // shell entero queda montado (oculto) bajo reproductor/karaoke:
-  // abrir un overlay tampoco desmonta Descargas.
+  // Actividad queda montada tras la primera visita y el shell
+  // entero queda montado (oculto) bajo reproductor/karaoke. La
+  // operación en curso vive en OperationsProvider, no en la
+  // pantalla: cambiar de pestaña no la interrumpe.
   const screen = (
     <>
-      {downloadsVisited ? (
+      {activityVisited ? (
         <View
-          style={tab === 'descargas' ? styles.main : styles.hidden}
-          accessibilityElementsHidden={tab !== 'descargas'}
-          importantForAccessibility={tab === 'descargas' ? 'auto' : 'no-hide-descendants'}
+          style={tab === 'actividad' ? styles.main : styles.hidden}
+          accessibilityElementsHidden={tab !== 'actividad'}
+          importantForAccessibility={tab === 'actividad' ? 'auto' : 'no-hide-descendants'}
         >
-          <DownloadsScreen />
+          <ActivityScreen />
         </View>
       ) : null}
-      {tab === 'descargas' ? null : tab === 'musica' ? (
+      {tab === 'actividad' ? null : tab === 'inicio' ? (
         <MusicScreen onOpenPlayer={openPlayerFromContent} />
       ) : tab === 'karaoke' ? (
         <KaraokeScreen
           active={false}
           visible={!overlayOpen}
-          onExit={() => setTab('musica')}
+          onExit={() => setTab('inicio')}
         />
       ) : (
         <SettingsScreen />
@@ -160,7 +161,7 @@ const Shell = (): React.JSX.Element => {
         onPress={() => {
           setRestoreFocus(false);
           setTab(item.key);
-          if (item.key === 'descargas') setDownloadsVisited(true);
+          if (item.key === 'actividad') setActivityVisited(true);
         }}
         onFocus={clearRestoreFocus}
         hasTVPreferredFocus={isTV && active && tabPreferred}
@@ -237,8 +238,10 @@ const Shell = (): React.JSX.Element => {
 const App = (): React.JSX.Element => (
   <SafeAreaProvider>
     <AppProvider>
-      <StatusBar style="light" />
-      <Shell />
+      <OperationsProvider>
+        <StatusBar style="light" />
+        <Shell />
+      </OperationsProvider>
     </AppProvider>
   </SafeAreaProvider>
 );

@@ -166,8 +166,8 @@ export const KaraokeScreen = ({
   const [party, setParty] = useState(isTV);
   const [syncOpen, setSyncOpen] = useState(false);
   const [palette, setPalette] = useState<readonly [string, string, string]>([
-    '#3B0A24',
-    '#160A2E',
+    '#281A24',
+    '#100B10',
     colors.bg,
   ]);
   const lines = useLyrics(app.current);

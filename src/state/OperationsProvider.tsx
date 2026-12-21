@@ -1,0 +1,1177 @@
+// Motor de operaciones de playlist: descarga, revisión (check),
+// buscar nuevas (refresh) y reparación, contra el contrato spo v2
+// con fallback a descarga clásica en servidor viejo.
+//
+// Una sola operación activa a la vez, persistida: si la app se
+// cierra, al volver se reanuda la escucha del job (sigue en el
+// servidor) y al terminar se importa igual. Cancelar pide
+// cancelación al servidor y deja de escuchar; lo ya guardado se
+// conserva. El manifiesto solo se actualiza con hechos: metadata
+// recibida, archivos importados verificados, diffs de la revisión.
+
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import { useApp } from './AppProvider';
+import {
+  careIssues,
+  findPlaylist,
+  findPlaylistByFolder,
+  findPlaylistBySource,
+  knownTracksPayload,
+  localSongId,
+  matchLocalToRemote,
+  sanitizeFolderName,
+  upsertPlaylist,
+  type ActiveOperation,
+  type CareIssue,
+  type HistoryEntry,
+  type Manifest,
+  type ManifestPlaylist,
+  type ManifestTrack,
+  type OperationKind,
+  type OperationPhase,
+  type RepairActionType,
+} from '../services/manifestCore';
+import {
+  loadActiveOperation,
+  loadHistory,
+  saveActiveOperation,
+  saveHistory,
+} from '../services/activity';
+import {
+  cancelJob,
+  createJob,
+  createOperationJob,
+  errorCodeOf,
+  getCapabilities,
+  getJob,
+  importOperationFiles,
+  parseSpotifyRef,
+  subscribeJobEvents,
+  type Capabilities,
+  type ImportedTrackResult,
+} from '../services/spoApi';
+import {
+  finishDownloadNotification,
+  showDownloadProgress,
+  startDownloadNotification,
+  clearDownloadNotification,
+} from '../services/notifications';
+import type { JobDetail, JobTrack } from '../types';
+
+export type ServerMode = 'unknown' | 'v2' | 'legacy' | 'offline' | 'unpaired';
+
+export type LinkProposal = {
+  collectionName: string;
+  folder: string;
+  url: string;
+  spotifyId: string;
+  kind: 'playlist' | 'album' | 'track';
+  remoteName: string;
+  remoteTracks: JobTrack[];
+  matched: { songId: string; title: string; fileName: string }[];
+  conflicts: { songId: string; title: string; candidates: string[] }[];
+  missingCount: number;
+  localOnlyFiles: string[];
+};
+
+type OperationsState = {
+  serverMode: ServerMode;
+  capabilities: Capabilities | null;
+  refreshCapabilities: () => Promise<{ mode: ServerMode; caps: Capabilities | null }>;
+  active: ActiveOperation | null;
+  history: HistoryEntry[];
+  message: string | null;
+  clearMessage: () => void;
+  startDownload: (url: string, trackDestFolder?: string | null) => Promise<void>;
+  checkPlaylist: (localId: string) => Promise<void>;
+  refreshPlaylist: (localId: string) => Promise<void>;
+  repairPlaylist: (
+    localId: string,
+    actions: { songId: string; type: RepairActionType }[],
+  ) => Promise<void>;
+  cancelActive: () => Promise<void>;
+  proposeLink: (collectionName: string, url: string) => Promise<LinkProposal | null>;
+  confirmLink: (
+    proposal: LinkProposal,
+    choices: Record<string, string | null>,
+  ) => Promise<void>;
+  careFor: (playlist: ManifestPlaylist) => CareIssue[];
+  presentFilesFor: (playlist: ManifestPlaylist) => Set<string>;
+};
+
+const OperationsContext = createContext<OperationsState | null>(null);
+
+export const useOperations = (): OperationsState => {
+  const ctx = useContext(OperationsContext);
+  if (!ctx) throw new Error('useOperations fuera de OperationsProvider');
+  return ctx;
+};
+
+const TERMINAL = new Set(['done', 'failed', 'error', 'cancelled', 'canceled']);
+
+const phaseFromJob = (job: JobDetail): OperationPhase => {
+  const raw = job.operation?.phase ?? job.status;
+  if (raw === 'queued' || raw === 'pending') return 'queued';
+  if (raw === 'metadata') return 'metadata';
+  if (raw === 'planning' || raw === 'plan') return 'planning';
+  if (raw === 'downloading' || raw === 'running') return 'downloading';
+  if (raw === 'importing') return 'importing';
+  if (raw === 'cancelled' || raw === 'canceled') return 'cancelled';
+  if (raw === 'failed' || raw === 'error') return 'failed';
+  if (raw === 'done') return 'done';
+  return 'downloading';
+};
+
+const trackCounts = (job: JobDetail): { total: number; completed: number; failed: number } => {
+  const total = job.summary?.total || job.tracks.length;
+  const completed = job.tracks.filter(
+    (t) => t.status === 'ok' || t.status === 'skipped',
+  ).length;
+  const failed = job.tracks.filter((t) => t.status === 'failed').length;
+  return { total, completed, failed };
+};
+
+export const OperationsProvider = ({
+  children,
+}: {
+  children: React.ReactNode;
+}): React.JSX.Element => {
+  const app = useApp();
+  const [serverMode, setServerMode] = useState<ServerMode>('unknown');
+  const [capabilities, setCapabilities] = useState<Capabilities | null>(null);
+  const [active, setActive] = useState<ActiveOperation | null>(null);
+  const [history, setHistory] = useState<HistoryEntry[]>([]);
+  const [message, setMessage] = useState<string | null>(null);
+  const activeRef = useRef<ActiveOperation | null>(null);
+  const cleanupRef = useRef<(() => void) | null>(null);
+  const finishingRef = useRef<string | null>(null);
+  const recoveredRef = useRef(false);
+  const appRef = useRef(app);
+  useEffect(() => {
+    appRef.current = app;
+  }, [app]);
+
+  const setActiveBoth = useCallback((op: ActiveOperation | null): void => {
+    activeRef.current = op;
+    setActive(op);
+    saveActiveOperation(op).catch(() => undefined);
+  }, []);
+
+  const patchActive = useCallback(
+    (patch: Partial<ActiveOperation>): void => {
+      const prev = activeRef.current;
+      if (!prev) return;
+      setActiveBoth({ ...prev, ...patch, updatedAt: Date.now() });
+    },
+    [setActiveBoth],
+  );
+
+  const pushHistory = useCallback((entry: HistoryEntry): void => {
+    setHistory((prev) => {
+      const next = [entry, ...prev.filter((h) => h.clientOperationId !== entry.clientOperationId)].slice(0, 50);
+      saveHistory(next).catch(() => undefined);
+      return next;
+    });
+  }, []);
+
+  const refreshCapabilities = useCallback(
+    async (): Promise<{ mode: ServerMode; caps: Capabilities | null }> => {
+      const { baseUrl, settings } = appRef.current;
+      if (!baseUrl) {
+        setServerMode('unpaired');
+        setCapabilities(null);
+        return { mode: 'unpaired', caps: null };
+      }
+      try {
+        const caps = await getCapabilities(baseUrl, settings.accessCode);
+        if (caps && caps.apiVersion >= 2) {
+          setCapabilities(caps);
+          setServerMode('v2');
+          return { mode: 'v2', caps };
+        }
+        // Sin capabilities: se confirma salud con la ruta clásica.
+        const online = await import('../services/spoApi').then((m) =>
+          m.checkServer(baseUrl, settings.accessCode),
+        );
+        setCapabilities(null);
+        const mode: ServerMode = online ? 'legacy' : 'offline';
+        setServerMode(mode);
+        return { mode, caps: null };
+      } catch {
+        setCapabilities(null);
+        setServerMode('offline');
+        return { mode: 'offline', caps: null };
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!app.hydrated) return;
+    refreshCapabilities().catch(() => undefined);
+    // Solo al hidratar y cuando cambia el emparejamiento.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [app.hydrated, app.baseUrl, app.settings.accessCode]);
+
+  const presentFilesFor = useCallback(
+    (playlist: ManifestPlaylist): Set<string> => {
+      const merged = new Set<string>();
+      for (const key of [playlist.folder.toLowerCase(), playlist.name.toLowerCase()]) {
+        const set = appRef.current.presentByFolder.get(key);
+        if (set) for (const name of set) merged.add(name);
+      }
+      return merged;
+    },
+    [],
+  );
+
+  const careFor = useCallback(
+    (playlist: ManifestPlaylist): CareIssue[] =>
+      careIssues(playlist, presentFilesFor(playlist)),
+    [presentFilesFor],
+  );
+
+  // ── Manifiesto desde un job terminado ───────────────────────────
+  const applyJobToManifest = useCallback(
+    async (
+      op: ActiveOperation,
+      job: JobDetail,
+      imported: ImportedTrackResult[],
+    ): Promise<ManifestPlaylist | null> => {
+      const current = appRef.current;
+      const now = Date.now();
+      const ref = op.url ? parseSpotifyRef(op.url) : null;
+      const collectionName =
+        job.collection?.name ?? op.playlistName ?? 'Playlist';
+      const folder = sanitizeFolderName(job.collection?.folder ?? collectionName);
+      let playlist: ManifestPlaylist | null =
+        (op.playlistLocalId
+          ? findPlaylist(current.manifest, op.playlistLocalId)
+          : null) ??
+        findPlaylistBySource(
+          current.manifest,
+          job.collection?.spotifyId ?? ref?.spotifyId ?? null,
+          op.url,
+        ) ??
+        findPlaylistByFolder(current.manifest, folder);
+
+      if (!playlist && ref?.kind === 'track') {
+        // Canción suelta sin playlist destino: no se inventa una
+        // playlist en el índice; el archivo ya quedó importado.
+        return null;
+      }
+      if (!playlist) {
+        playlist = {
+          localId: `pl-${now.toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+          name: collectionName,
+          folder,
+          kind:
+            job.collection?.kind === 'album'
+              ? 'album'
+              : job.collection?.kind === 'track'
+                ? 'track'
+                : 'playlist',
+          source: {
+            provider: ref ? 'spotify' : 'local',
+            spotifyId: job.collection?.spotifyId ?? ref?.spotifyId ?? null,
+            url: job.collection?.url ?? op.url,
+          },
+          linked: Boolean(ref),
+          createdAt: now,
+          lastCheckedAt: null,
+          lastRefreshAt: null,
+          tracks: [],
+        };
+      }
+
+      const importedBySong = new Map<string, ImportedTrackResult>();
+      const importedByTitle = new Map<string, ImportedTrackResult>();
+      for (const result of imported) {
+        if (result.songId) importedBySong.set(result.songId, result);
+        importedByTitle.set(result.title.toLowerCase(), result);
+      }
+      const remoteSongIds = new Set<string>();
+      const tracksBySong = new Map(playlist.tracks.map((t) => [t.songId, t]));
+
+      for (const jobTrack of job.tracks) {
+        const songId =
+          jobTrack.songId ?? localSongId(jobTrack.title, jobTrack.artists);
+        remoteSongIds.add(songId);
+        // Si antes era local:<hash> y ahora llega el id real, la
+        // entrada vieja se funde en la nueva (identidad estable).
+        const legacyId = localSongId(jobTrack.title, jobTrack.artists);
+        const prev =
+          tracksBySong.get(songId) ??
+          (legacyId !== songId ? tracksBySong.get(legacyId) : undefined);
+        if (prev && prev.songId !== songId) tracksBySong.delete(prev.songId);
+        const result =
+          importedBySong.get(songId) ??
+          importedByTitle.get(jobTrack.title.toLowerCase());
+        const diff =
+          jobTrack.diff ??
+          (jobTrack.status === 'ok'
+            ? 'ok'
+            : jobTrack.status === 'failed'
+              ? 'failed'
+              : jobTrack.status === 'skipped'
+                ? 'ok'
+                : null);
+        const next: ManifestTrack = {
+          songId,
+          title: jobTrack.title,
+          artists: jobTrack.artists,
+          album: jobTrack.album ?? prev?.album ?? null,
+          durationSec: jobTrack.durationSec ?? prev?.durationSec ?? null,
+          fileName: result?.fileName ?? prev?.fileName ?? null,
+          folder: result?.fileName ? folder : (prev?.folder ?? null),
+          fileSource: result?.fileName ? 'interna' : (prev?.fileSource ?? null),
+          lyricsFileName: result?.lyricsFileName ?? prev?.lyricsFileName ?? null,
+          plainLyricsFileName:
+            result?.plainLyricsFileName ?? prev?.plainLyricsFileName ?? null,
+          lyricsState:
+            result && result.lyricsState !== 'unknown'
+              ? result.lyricsState
+              : jobTrack.lyricsState === 'synced' ||
+                  jobTrack.lyricsState === 'plain' ||
+                  jobTrack.lyricsState === 'missing'
+                ? jobTrack.lyricsState
+                : jobTrack.lyrics
+                  ? 'synced'
+                  : (prev?.lyricsState ?? 'unknown'),
+          quality: jobTrack.quality
+            ? {
+                bitrateKbps: jobTrack.quality.bitrateKbps ?? null,
+                codec: jobTrack.quality.codec ?? null,
+              }
+            : (prev?.quality ?? null),
+          addedAt: prev?.addedAt ?? (result?.fileName ? now : null),
+          lastCheckedAt: now,
+          lastFailure:
+            jobTrack.status === 'failed' || result?.status === 'failed'
+              ? {
+                  at: now,
+                  reasonCode:
+                    result?.errorCode ?? jobTrack.reasonCode ?? 'not-found',
+                }
+              : null,
+          localOnly: false,
+          removedFromRemoteAt: null,
+          lastDiff: diff,
+        };
+        tracksBySong.set(songId, next);
+      }
+
+      // Lo que estaba y ya no viene en el origen: se conserva local.
+      // Solo en check/refresh/download de playlist completa el job
+      // trae la lista entera; en repair viene parcial y no se marca.
+      if (op.kind !== 'repair' && job.tracks.length > 0) {
+        for (const [songId, track] of tracksBySong) {
+          if (!remoteSongIds.has(songId) && !track.localOnly) {
+            tracksBySong.set(songId, {
+              ...track,
+              localOnly: true,
+              removedFromRemoteAt: track.removedFromRemoteAt ?? now,
+              lastDiff: 'removed',
+            });
+          }
+        }
+      }
+
+      const updated: ManifestPlaylist = {
+        ...playlist,
+        // Con destino explícito manda el nombre local; en descarga
+        // de playlist manda el nombre de origen.
+        name: op.playlistLocalId ? playlist.name : collectionName || playlist.name,
+        folder: playlist.folder || folder,
+        source: {
+          provider: ref || playlist.source.provider === 'spotify' ? 'spotify' : 'local',
+          spotifyId:
+            job.collection?.spotifyId ?? ref?.spotifyId ?? playlist.source.spotifyId,
+          url: job.collection?.url ?? op.url ?? playlist.source.url,
+        },
+        linked: playlist.linked || Boolean(ref),
+        lastCheckedAt: now,
+        lastRefreshAt:
+          op.kind === 'refresh' || op.kind === 'download'
+            ? now
+            : playlist.lastRefreshAt,
+        tracks: [...tracksBySong.values()],
+      };
+      const nextManifest: Manifest = upsertPlaylist(current.manifest, updated, now);
+      await current.updateManifest(nextManifest);
+      return updated;
+    },
+    [],
+  );
+
+  const finishOperation = useCallback(
+    async (op: ActiveOperation, job: JobDetail): Promise<void> => {
+      if (finishingRef.current === op.clientOperationId) return;
+      finishingRef.current = op.clientOperationId;
+      cleanupRef.current?.();
+      cleanupRef.current = null;
+      const current = appRef.current;
+      const cancelled = job.status === 'cancelled' || job.status === 'canceled';
+      const failedJob = job.status === 'failed' || job.status === 'error';
+      let imported: ImportedTrackResult[] = [];
+      let importFailed = false;
+
+      if (!cancelled && op.kind !== 'check') {
+        patchActive({ phase: 'importing' });
+        const ref = op.url ? parseSpotifyRef(op.url) : null;
+        const isTrack = ref?.kind === 'track' && !op.playlistLocalId;
+        const targetPlaylist = op.playlistLocalId
+          ? findPlaylist(current.manifest, op.playlistLocalId)
+          : null;
+        const folder = isTrack
+          ? null
+          : sanitizeFolderName(
+              targetPlaylist?.folder ??
+                job.collection?.folder ??
+                job.collection?.name ??
+                op.playlistName,
+            );
+        try {
+          imported = await importOperationFiles(
+            current.baseUrl,
+            job,
+            {
+              folder,
+              replaceSongIds: new Set(
+                job.tracks
+                  .filter((t) => t.action === 'replace-audio' && t.songId)
+                  .map((t) => t.songId as string),
+              ),
+              replaceLyrics: op.kind === 'repair',
+            },
+            current.settings.accessCode,
+          );
+        } catch {
+          importFailed = true;
+        }
+      }
+
+      const playlist = cancelled
+        ? null
+        : await applyJobToManifest(op, job, imported).catch(() => null);
+      await current.rescan(true).catch(() => undefined);
+
+      const counts = trackCounts(job);
+      const importedCount = imported.filter(
+        (r) => r.status === 'imported' || r.status === 'replaced',
+      ).length;
+      const status: HistoryEntry['status'] = cancelled
+        ? 'cancelled'
+        : failedJob || importFailed
+          ? 'failed'
+          : 'done';
+      const errorCode = cancelled
+        ? 'cancelled'
+        : importFailed
+          ? 'import-failed'
+          : failedJob
+            ? (job.errorCode ?? 'unknown')
+            : null;
+      pushHistory({
+        clientOperationId: op.clientOperationId,
+        kind: op.kind,
+        playlistName: playlist?.name ?? op.playlistName,
+        finishedAt: Date.now(),
+        status,
+        total: counts.total,
+        completed: op.kind === 'check' ? counts.total : Math.max(counts.completed, importedCount),
+        failed: counts.failed,
+        errorCode,
+      });
+      setActiveBoth(null);
+      finishingRef.current = null;
+      if (status === 'done') {
+        setMessage(
+          op.kind === 'check'
+            ? `Revisión lista: ${playlist?.name ?? op.playlistName}. El detalle está en Cuidado.`
+            : `${playlist?.name ?? op.playlistName} lista en la biblioteca.`,
+        );
+        finishDownloadNotification({
+          ok: true,
+          title: `${playlist?.name ?? op.playlistName} lista`,
+          body: 'La biblioteca ya está actualizada.',
+        });
+      } else if (status === 'cancelled') {
+        setMessage('Operación cancelada. Lo ya guardado se conserva.');
+        clearDownloadNotification();
+      } else {
+        setMessage(
+          importFailed
+            ? 'Se descargó, pero no se pudo guardar todo. Se reintenta desde Actividad o Cuidado.'
+            : 'La operación no se completó. El detalle quedó en Actividad.',
+        );
+        finishDownloadNotification({
+          ok: false,
+          title: 'No se completó la operación',
+          body: 'Se abre S!Play para ver qué pasó y reintentar.',
+        });
+      }
+    },
+    [applyJobToManifest, patchActive, pushHistory, setActiveBoth],
+  );
+
+  const watchJob = useCallback(
+    (op: ActiveOperation, jobId: string): void => {
+      cleanupRef.current?.();
+      const current = appRef.current;
+      let stopped = false;
+      let fastPoll: ReturnType<typeof setInterval> | null = null;
+
+      const pollOnce = async (): Promise<void> => {
+        try {
+          const job = await getJob(current.baseUrl, jobId, current.settings.accessCode);
+          if (stopped) return;
+          const counts = trackCounts(job);
+          const currentTitle =
+            job.tracks.find((t) => t.status === 'downloading')?.title ?? null;
+          patchActive({
+            jobId,
+            phase: phaseFromJob(job),
+            playlistName: job.collection?.name ?? op.playlistName,
+            total: counts.total,
+            completed: counts.completed,
+            failed: counts.failed,
+            currentTitle,
+          });
+          showDownloadProgress({
+            collectionName: job.collection?.name ?? op.playlistName,
+            done: counts.completed,
+            total: counts.total,
+            currentTitle,
+          });
+          if (TERMINAL.has(job.status)) {
+            stopped = true;
+            const latest = activeRef.current ?? op;
+            await finishOperation({ ...latest, jobId }, job);
+          }
+        } catch {
+          // Polling tolerante: el siguiente intento cubre.
+        }
+      };
+      const startFastPolling = (): void => {
+        if (fastPoll || stopped) return;
+        fastPoll = setInterval(() => {
+          pollOnce().catch(() => undefined);
+        }, 2500);
+      };
+      const unsubscribe = subscribeJobEvents(
+        current.baseUrl,
+        jobId,
+        (event) => {
+          if (event.type === 'operation' && event.operation.phase) {
+            patchActive({
+              phase: phaseFromJob({
+                operation: { kind: '', phase: event.operation.phase },
+                status: '',
+              } as JobDetail),
+            });
+          } else if (
+            event.type === 'track' ||
+            event.type === 'tracks' ||
+            event.type === 'metadata' ||
+            event.type === 'plan' ||
+            event.type === 'collection' ||
+            event.type === 'done'
+          ) {
+            pollOnce().catch(() => undefined);
+          } else if (event.type === 'error') {
+            patchActive({ errorCode: event.errorCode ?? 'unknown' });
+            pollOnce().catch(() => undefined);
+          }
+        },
+        startFastPolling,
+        current.settings.accessCode,
+      );
+      const slowPoll = setInterval(() => {
+        pollOnce().catch(() => undefined);
+      }, 6000);
+      pollOnce().catch(() => undefined);
+      cleanupRef.current = () => {
+        stopped = true;
+        unsubscribe();
+        if (fastPoll) clearInterval(fastPoll);
+        clearInterval(slowPoll);
+      };
+    },
+    [finishOperation, patchActive],
+  );
+
+  const runOperation = useCallback(
+    async (input: {
+      kind: OperationKind;
+      url: string;
+      playlist: ManifestPlaylist | null;
+      playlistName: string;
+      actions: { songId: string; type: RepairActionType }[];
+    }): Promise<void> => {
+      const current = appRef.current;
+      if (activeRef.current) {
+        setMessage('Ya hay una operación en curso. Se espera a que termine o se cancela desde Actividad.');
+        return;
+      }
+      if (!current.baseUrl) {
+        setMessage('Este dispositivo aún no está emparejado. La invitación se pega en Ajustes, Descargas.');
+        return;
+      }
+      setMessage(null);
+      // Capacidades frescas: decidir v2 vs clásico con hechos.
+      const fresh =
+        serverMode === 'v2' || serverMode === 'legacy'
+          ? { mode: serverMode, caps: capabilities }
+          : await refreshCapabilities();
+      const useV2 =
+        fresh.mode === 'v2' &&
+        (fresh.caps === null || fresh.caps.operations.includes(input.kind));
+      if (!useV2 && input.kind !== 'download') {
+        setMessage(
+          'El servidor de casa aún no admite revisión de playlists. La descarga clásica sigue disponible desde Actividad.',
+        );
+        return;
+      }
+      const now = Date.now();
+      const op: ActiveOperation = {
+        clientOperationId: `${current.deviceId || 'dev'}-${now.toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+        jobId: null,
+        kind: input.kind,
+        phase: 'queued',
+        playlistLocalId: input.playlist?.localId ?? null,
+        playlistName: input.playlist?.name ?? input.playlistName,
+        url: input.url,
+        startedAt: now,
+        updatedAt: now,
+        total: 0,
+        completed: 0,
+        failed: 0,
+        currentTitle: null,
+        errorCode: null,
+        legacy: !useV2,
+      };
+      setActiveBoth(op);
+      startDownloadNotification({ done: 0, total: 0 });
+      try {
+        const created = useV2
+          ? await createOperationJob(
+              current.baseUrl,
+              {
+                url: input.url,
+                clientOperationId: op.clientOperationId,
+                kind: input.kind,
+                knownTracks: input.playlist
+                  ? knownTracksPayload(input.playlist, presentFilesFor(input.playlist))
+                  : [],
+                actions: input.actions,
+                deviceId: current.deviceId || undefined,
+              },
+              current.settings.accessCode,
+            )
+          : await createJob(current.baseUrl, input.url, current.settings.accessCode);
+        const withJob = { ...op, jobId: created.id };
+        setActiveBoth(withJob);
+        watchJob(withJob, created.id);
+      } catch (err) {
+        const errorCode = errorCodeOf(err);
+        pushHistory({
+          clientOperationId: op.clientOperationId,
+          kind: op.kind,
+          playlistName: op.playlistName,
+          finishedAt: Date.now(),
+          status: 'failed',
+          total: 0,
+          completed: 0,
+          failed: 0,
+          errorCode,
+        });
+        setActiveBoth(null);
+        clearDownloadNotification();
+        setMessage(
+          errorCode === 'unauthorized'
+            ? 'El código de acceso no es correcto. Se revisa en Ajustes, Descargas.'
+            : errorCode === 'rate-limited'
+              ? 'Se alcanzó el límite de descargas por ahora. Se reintenta en un rato.'
+              : errorCode === 'invalid-url'
+                ? 'Ese link no es válido. Se pega un link de playlist, álbum o canción de Spotify.'
+                : 'Sin conexión con el servicio de descargas. Se revisa la conexión y se reintenta.',
+        );
+        refreshCapabilities().catch(() => undefined);
+      }
+    },
+    [
+      capabilities,
+      presentFilesFor,
+      pushHistory,
+      refreshCapabilities,
+      serverMode,
+      setActiveBoth,
+      watchJob,
+    ],
+  );
+
+  const startDownload = useCallback(
+    async (url: string, trackDestFolder?: string | null): Promise<void> => {
+      const ref = parseSpotifyRef(url);
+      if (!ref) {
+        setMessage('Ese link no es válido. Se pega un link de playlist, álbum o canción de Spotify.');
+        return;
+      }
+      const existing = findPlaylistBySource(appRef.current.manifest, ref.spotifyId, url);
+      if (existing && ref.kind !== 'track') {
+        // Ya vinculada: descargar de nuevo = buscar nuevas.
+        await runOperation({
+          kind: 'refresh',
+          url: existing.source.url ?? url,
+          playlist: existing,
+          playlistName: existing.name,
+          actions: [],
+        });
+        return;
+      }
+      await runOperation({
+        kind: 'download',
+        url,
+        playlist: trackDestFolder
+          ? findPlaylistByFolder(appRef.current.manifest, trackDestFolder)
+          : existing,
+        playlistName:
+          ref.kind === 'track' ? 'Canción' : ref.kind === 'album' ? 'Álbum' : 'Playlist',
+        actions: [],
+      });
+    },
+    [runOperation],
+  );
+
+  const playlistOrMessage = useCallback(
+    (localId: string): ManifestPlaylist | null => {
+      const playlist = findPlaylist(appRef.current.manifest, localId);
+      if (!playlist) {
+        setMessage('Esa playlist ya no está en el índice local.');
+        return null;
+      }
+      if (!playlist.linked || !playlist.source.url) {
+        setMessage('Esa playlist aún no está vinculada. Se vincula pegando su link en el detalle.');
+        return null;
+      }
+      return playlist;
+    },
+    [],
+  );
+
+  const checkPlaylist = useCallback(
+    async (localId: string): Promise<void> => {
+      const playlist = playlistOrMessage(localId);
+      if (!playlist?.source.url) return;
+      await runOperation({
+        kind: 'check',
+        url: playlist.source.url,
+        playlist,
+        playlistName: playlist.name,
+        actions: [],
+      });
+    },
+    [playlistOrMessage, runOperation],
+  );
+
+  const refreshPlaylist = useCallback(
+    async (localId: string): Promise<void> => {
+      const playlist = playlistOrMessage(localId);
+      if (!playlist?.source.url) return;
+      await runOperation({
+        kind: 'refresh',
+        url: playlist.source.url,
+        playlist,
+        playlistName: playlist.name,
+        actions: [],
+      });
+    },
+    [playlistOrMessage, runOperation],
+  );
+
+  const repairPlaylist = useCallback(
+    async (
+      localId: string,
+      actions: { songId: string; type: RepairActionType }[],
+    ): Promise<void> => {
+      const playlist = playlistOrMessage(localId);
+      if (!playlist?.source.url) return;
+      if (actions.length === 0) {
+        setMessage('No hay nada que reparar en esta playlist.');
+        return;
+      }
+      await runOperation({
+        kind: 'repair',
+        url: playlist.source.url,
+        playlist,
+        playlistName: playlist.name,
+        actions,
+      });
+    },
+    [playlistOrMessage, runOperation],
+  );
+
+  const cancelActive = useCallback(async (): Promise<void> => {
+    const op = activeRef.current;
+    if (!op) return;
+    const current = appRef.current;
+    let serverCancelled = false;
+    if (op.jobId && current.baseUrl) {
+      serverCancelled = await cancelJob(
+        current.baseUrl,
+        op.jobId,
+        current.settings.accessCode,
+      );
+    }
+    cleanupRef.current?.();
+    cleanupRef.current = null;
+    pushHistory({
+      clientOperationId: op.clientOperationId,
+      kind: op.kind,
+      playlistName: op.playlistName,
+      finishedAt: Date.now(),
+      status: 'cancelled',
+      total: op.total,
+      completed: op.completed,
+      failed: op.failed,
+      errorCode: 'cancelled',
+    });
+    setActiveBoth(null);
+    clearDownloadNotification();
+    setMessage(
+      serverCancelled
+        ? 'Operación cancelada. Lo ya guardado se conserva.'
+        : 'Se dejó de seguir la operación en este dispositivo. Si el servidor no admite cancelación, puede terminar por su cuenta; lo guardado se conserva y la revisión lo reconcilia.',
+    );
+  }, [pushHistory, setActiveBoth]);
+
+  // ── Vincular carpeta vieja ──────────────────────────────────────
+  const proposeLink = useCallback(
+    async (collectionName: string, url: string): Promise<LinkProposal | null> => {
+      const current = appRef.current;
+      const ref = parseSpotifyRef(url);
+      if (!ref || ref.kind === 'track') {
+        setMessage('Para vincular se pega el link de la playlist o el álbum, no de una canción suelta.');
+        return null;
+      }
+      if (!current.baseUrl) {
+        setMessage('Este dispositivo aún no está emparejado. La invitación se pega en Ajustes, Descargas.');
+        return null;
+      }
+      const fresh =
+        serverMode === 'v2'
+          ? { mode: serverMode, caps: capabilities }
+          : await refreshCapabilities();
+      if (fresh.mode !== 'v2') {
+        setMessage(
+          'El servidor de casa aún no admite revisión, así que vincular sin descargar todo no es posible todavía. La descarga clásica a la misma carpeta sigue disponible y no sobrescribe.',
+        );
+        return null;
+      }
+      if (activeRef.current) {
+        setMessage('Ya hay una operación en curso. Se espera a que termine o se cancela desde Actividad.');
+        return null;
+      }
+      // Revisión remota sin descargar: job check efímero, sin tocar
+      // archivos. El resultado se presenta y la persona confirma.
+      setMessage('Leyendo la playlist de origen para comparar…');
+      try {
+        const created = await createOperationJob(
+          current.baseUrl,
+          {
+            url,
+            clientOperationId: `${current.deviceId || 'dev'}-link-${Date.now().toString(36)}`,
+            kind: 'check',
+            knownTracks: [],
+            actions: [],
+            deviceId: current.deviceId || undefined,
+          },
+          current.settings.accessCode,
+        );
+        let job: JobDetail | null = null;
+        for (let attempt = 0; attempt < 60; attempt += 1) {
+          job = await getJob(current.baseUrl, created.id, current.settings.accessCode);
+          if (TERMINAL.has(job.status)) break;
+          await new Promise((resolve) => setTimeout(resolve, 2000));
+        }
+        if (!job || job.status === 'failed' || job.status === 'error') {
+          setMessage('No se pudo leer la playlist de origen. Se revisa el link y se reintenta.');
+          return null;
+        }
+        const collection = current.collections.find((c) => c.name === collectionName);
+        const localFiles = (collection?.tracks ?? []).map((t) => ({
+          fileName: t.fileName,
+          title: t.title,
+          artist: t.artist,
+          hasSyncedLyrics: Boolean(t.lyricsUri),
+          hasPlainLyrics: Boolean(t.plainLyricsUri),
+        }));
+        const remote = job.tracks
+          .filter((t) => t.songId)
+          .map((t) => ({
+            songId: t.songId as string,
+            title: t.title,
+            artists: t.artists,
+            album: t.album ?? null,
+            durationSec: t.durationSec ?? null,
+          }));
+        const result = matchLocalToRemote(localFiles, remote);
+        setMessage(null);
+        return {
+          collectionName,
+          folder: sanitizeFolderName(collectionName),
+          url,
+          spotifyId: ref.spotifyId,
+          kind: ref.kind,
+          remoteName: job.collection?.name ?? collectionName,
+          remoteTracks: job.tracks,
+          matched: [...result.matched.entries()].map(([songId, file]) => ({
+            songId,
+            title: remote.find((r) => r.songId === songId)?.title ?? file.title,
+            fileName: file.fileName,
+          })),
+          conflicts: [...result.conflicts.entries()].map(([songId, candidates]) => ({
+            songId,
+            title: remote.find((r) => r.songId === songId)?.title ?? songId,
+            candidates: candidates.map((c) => c.fileName),
+          })),
+          missingCount: result.missingRemote.length,
+          localOnlyFiles: result.unmatchedLocal.map((f) => f.fileName),
+        };
+      } catch (err) {
+        setMessage(
+          errorCodeOf(err) === 'unauthorized'
+            ? 'El código de acceso no es correcto. Se revisa en Ajustes, Descargas.'
+            : 'Sin conexión con el servicio de descargas. Se revisa la conexión y se reintenta.',
+        );
+        return null;
+      }
+    },
+    [capabilities, refreshCapabilities, serverMode],
+  );
+
+  const confirmLink = useCallback(
+    async (
+      proposal: LinkProposal,
+      choices: Record<string, string | null>,
+    ): Promise<void> => {
+      const current = appRef.current;
+      const now = Date.now();
+      const collection = current.collections.find(
+        (c) => c.name === proposal.collectionName,
+      );
+      const localByFile = new Map(
+        (collection?.tracks ?? []).map((t) => [t.fileName, t]),
+      );
+      const chosenFile = new Map<string, string>();
+      for (const match of proposal.matched) chosenFile.set(match.songId, match.fileName);
+      for (const [songId, fileName] of Object.entries(choices)) {
+        if (fileName) chosenFile.set(songId, fileName);
+      }
+      const claimed = new Set(chosenFile.values());
+
+      const existing =
+        findPlaylistBySource(current.manifest, proposal.spotifyId, proposal.url) ??
+        findPlaylistByFolder(current.manifest, proposal.folder);
+      const tracks: ManifestTrack[] = proposal.remoteTracks
+        .filter((t) => t.songId)
+        .map((t) => {
+          const songId = t.songId as string;
+          const fileName = chosenFile.get(songId) ?? null;
+          const local = fileName ? localByFile.get(fileName) : undefined;
+          return {
+            songId,
+            title: t.title,
+            artists: t.artists,
+            album: t.album ?? null,
+            durationSec: t.durationSec ?? null,
+            fileName,
+            folder: fileName ? proposal.folder : null,
+            fileSource: local
+              ? local.source === 'interna'
+                ? ('interna' as const)
+                : ('carpeta' as const)
+              : null,
+            lyricsFileName: local?.lyricsUri
+              ? fileName?.replace(/\.[^.]+$/, '.lrc') ?? null
+              : null,
+            plainLyricsFileName: local?.plainLyricsUri
+              ? fileName?.replace(/\.[^.]+$/, '.lyrics.txt') ?? null
+              : null,
+            lyricsState: local?.lyricsUri
+              ? ('synced' as const)
+              : local?.plainLyricsUri
+                ? ('plain' as const)
+                : fileName
+                  ? ('missing' as const)
+                  : ('unknown' as const),
+            quality: t.quality
+              ? {
+                  bitrateKbps: t.quality.bitrateKbps ?? null,
+                  codec: t.quality.codec ?? null,
+                }
+              : null,
+            addedAt: fileName ? now : null,
+            lastCheckedAt: now,
+            lastFailure: null,
+            localOnly: false,
+            removedFromRemoteAt: null,
+            lastDiff: fileName ? 'ok' : 'missing-audio',
+          };
+        });
+      // Archivos locales sin correspondencia: quedan como locales,
+      // visibles en Cuidado, jamás borrados ni movidos.
+      for (const track of collection?.tracks ?? []) {
+        if (claimed.has(track.fileName)) continue;
+        tracks.push({
+          songId: localSongId(track.title, [track.artist]),
+          title: track.title,
+          artists: [track.artist],
+          album: null,
+          durationSec: null,
+          fileName: track.fileName,
+          folder: proposal.folder,
+          fileSource: track.source === 'interna' ? 'interna' : 'carpeta',
+          lyricsFileName: track.lyricsUri
+            ? track.fileName.replace(/\.[^.]+$/, '.lrc')
+            : null,
+          plainLyricsFileName: track.plainLyricsUri
+            ? track.fileName.replace(/\.[^.]+$/, '.lyrics.txt')
+            : null,
+          lyricsState: track.lyricsUri
+            ? 'synced'
+            : track.plainLyricsUri
+              ? 'plain'
+              : 'missing',
+          quality: null,
+          addedAt: now,
+          lastCheckedAt: now,
+          lastFailure: null,
+          localOnly: true,
+          removedFromRemoteAt: null,
+          lastDiff: 'local-only',
+        });
+      }
+
+      const playlist: ManifestPlaylist = {
+        localId:
+          existing?.localId ??
+          `pl-${now.toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+        name: proposal.collectionName,
+        folder: proposal.folder,
+        kind: proposal.kind,
+        source: { provider: 'spotify', spotifyId: proposal.spotifyId, url: proposal.url },
+        linked: true,
+        createdAt: existing?.createdAt ?? now,
+        lastCheckedAt: now,
+        lastRefreshAt: existing?.lastRefreshAt ?? null,
+        tracks,
+      };
+      await current.updateManifest(upsertPlaylist(current.manifest, playlist, now));
+      await current.rescan(true).catch(() => undefined);
+      setMessage(
+        `Playlist vinculada: ${proposal.matched.length} canciones reconocidas, ${proposal.missingCount} faltantes por descargar. Nada se movió ni se borró.`,
+      );
+    },
+    [],
+  );
+
+  // ── Recuperación al arrancar ────────────────────────────────────
+  useEffect(() => {
+    if (!app.hydrated || recoveredRef.current) return;
+    recoveredRef.current = true;
+    let alive = true;
+    Promise.all([loadActiveOperation(), loadHistory()])
+      .then(([savedOp, savedHistory]) => {
+        if (!alive) return;
+        setHistory(savedHistory);
+        if (!savedOp) return;
+        if (savedOp.jobId && appRef.current.baseUrl) {
+          // El job sigue en el servidor: se reanuda la escucha.
+          setActiveBoth(savedOp);
+          watchJob(savedOp, savedOp.jobId);
+          setMessage('Se recuperó la operación que estaba en curso.');
+        } else {
+          pushHistory({
+            clientOperationId: savedOp.clientOperationId,
+            kind: savedOp.kind,
+            playlistName: savedOp.playlistName,
+            finishedAt: Date.now(),
+            status: 'failed',
+            total: savedOp.total,
+            completed: savedOp.completed,
+            failed: savedOp.failed,
+            errorCode: 'offline',
+          });
+          saveActiveOperation(null).catch(() => undefined);
+          setMessage(
+            'Una operación quedó interrumpida antes de empezar en el servidor. Se puede reintentar desde la playlist.',
+          );
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [app.hydrated]);
+
+  useEffect(
+    () => () => {
+      cleanupRef.current?.();
+      cleanupRef.current = null;
+    },
+    [],
+  );
+
+  const value = useMemo<OperationsState>(
+    () => ({
+      serverMode,
+      capabilities,
+      refreshCapabilities,
+      active,
+      history,
+      message,
+      clearMessage: () => setMessage(null),
+      startDownload,
+      checkPlaylist,
+      refreshPlaylist,
+      repairPlaylist,
+      cancelActive,
+      proposeLink,
+      confirmLink,
+      careFor,
+      presentFilesFor,
+    }),
+    [
+      serverMode,
+      capabilities,
+      refreshCapabilities,
+      active,
+      history,
+      message,
+      startDownload,
+      checkPlaylist,
+      refreshPlaylist,
+      repairPlaylist,
+      cancelActive,
+      proposeLink,
+      confirmLink,
+      careFor,
+      presentFilesFor,
+    ],
+  );
+
+  return (
+    <OperationsContext.Provider value={value}>{children}</OperationsContext.Provider>
+  );
+};

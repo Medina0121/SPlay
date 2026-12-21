@@ -100,7 +100,7 @@ type FocusPressableProps = PressableProps & {
   children: React.ReactNode;
 };
 
-// Pressable con anillo cian al enfocar (control remoto en TV) y
+// Pressable con anillo ámbar al enfocar (control remoto en TV) y
 // escala 0.96 al presionar, como el diseño aprobado. Rol botón y
 // estado disabled por defecto para TalkBack; quien necesite otro
 // rol (tab, adjustable) o estado selected lo pasa explícito.
@@ -427,9 +427,10 @@ export const LyricsPreview = ({
 const styles = StyleSheet.create({
   cover: { alignItems: 'center', justifyContent: 'center' },
   pressableBase: { borderWidth: 2, borderColor: 'transparent' },
+  // Foco ámbar grueso: en TV se distingue del magenta/cian de cartel.
   focused: {
-    borderColor: colors.cyan,
-    borderWidth: 2,
+    borderColor: colors.focus,
+    borderWidth: 3,
   },
   pressed: { transform: [{ scale: 0.96 }], opacity: 0.9 },
   errorBanner: {

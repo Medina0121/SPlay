@@ -2,7 +2,7 @@
   "expo": {
     "android": {
       "adaptiveIcon": {
-        "backgroundColor": "#0A0A12",
+        "backgroundColor": "#100B10",
         "foregroundImage": "./assets/images/adaptive-icon.png"
       },
       "package": "com.medina0121.splay",
@@ -17,7 +17,7 @@
         "android.permission.CHANGE_WIFI_MULTICAST_STATE",
         "android.permission.REQUEST_INSTALL_PACKAGES"
       ],
-      "versionCode": 2
+      "versionCode": 3
     },
     "icon": "./assets/images/icon.png",
     "name": "S!Play",
@@ -41,7 +41,7 @@
       [
         "expo-splash-screen",
         {
-          "backgroundColor": "#0A0A12",
+          "backgroundColor": "#100B10",
           "image": "./assets/images/splash.png",
           "resizeMode": "contain"
         }
@@ -70,12 +70,13 @@
         {
           "androidPlayServicesCastFrameworkVersion": "22.3.1"
         }
-      ]
+      ],
+      "expo-secure-store"
     ],
     "scheme": "splay",
     "slug": "splay",
     "userInterfaceStyle": "dark",
-    "version": "1.1.0",
+    "version": "1.2.0",
     "ios": {
       "infoPlist": {
         "UIBackgroundModes": [

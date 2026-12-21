@@ -20,7 +20,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { colors, isTV, sizes } from '../theme';
 import type { LyricLine, Track } from '../types';
 import { useApp, useBackHandler, useProgress } from '../state/AppProvider';
-import { useLyrics } from '../state/useLyrics';
+import { useLyrics, usePlainLyrics } from '../state/useLyrics';
 import { activeLineIndex } from '../services/lrc';
 import { getCoverPalette } from '../services/palette';
 import { shareLyricLine } from '../services/share';
@@ -296,11 +296,12 @@ export const PlayerScreen = ({
   const [sleepOpen, setSleepOpen] = useState(false);
   const [syncOpen, setSyncOpen] = useState(false);
   const [palette, setPalette] = useState<readonly [string, string, string]>([
-    '#3B0A24',
-    '#160A2E',
+    '#281A24',
+    '#100B10',
     colors.bg,
   ]);
   const lines = useLyrics(app.current);
+  const plainLyrics = usePlainLyrics(app.current);
   const { current, seekTo } = app;
   const showLyrics = lyricsFor !== null && lyricsFor === current?.id;
   const setShowLyrics = useCallback(
@@ -530,7 +531,14 @@ export const PlayerScreen = ({
 
         <QueuePanel visible={queueOpen} onClose={closeQueue} />
         {!showLyrics ? (
-          <PreviewLyrics lines={lines} offset={offset} onExpand={expandLyrics} />
+          lines.length > 0 ? (
+            <PreviewLyrics lines={lines} offset={offset} onExpand={expandLyrics} />
+          ) : plainLyrics ? (
+            <View style={styles.plainLyricsBox}>
+              <Text style={styles.plainLyricsTitle}>Letra sin sincronizar</Text>
+              <Text style={styles.plainLyricsText}>{plainLyrics}</Text>
+            </View>
+          ) : null
         ) : null}
       </ScrollView>
     </View>
@@ -565,6 +573,17 @@ const styles = StyleSheet.create({
   collection: { color: colors.muted, fontSize: sizes.smallFont, fontWeight: '700', textTransform: 'uppercase', flex: 1, textAlign: 'center' },
   coverBox: { alignItems: 'center', paddingVertical: isTV ? 30 : 20 },
   lyricsBox: { height: isTV ? 448 : 368, marginVertical: 10 },
+  plainLyricsBox: {
+    backgroundColor: colors.surface,
+    borderColor: colors.border,
+    borderWidth: 1,
+    borderRadius: sizes.cardRadius,
+    padding: 16,
+    gap: 8,
+    marginVertical: 10,
+  },
+  plainLyricsTitle: { color: colors.cyan, fontWeight: '900', fontSize: sizes.smallFont },
+  plainLyricsText: { color: colors.text, fontSize: sizes.bodyFont, lineHeight: sizes.bodyFont * 1.5 },
   lyricsHead: {
     flexDirection: 'row',
     alignItems: 'center',
