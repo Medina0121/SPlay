@@ -35,7 +35,15 @@ export type ManifestTrack = {
   quality: { bitrateKbps: number | null; codec: string | null } | null;
   addedAt: number | null;
   lastCheckedAt: number | null;
-  lastFailure: { at: number; reasonCode: string } | null;
+  // attempts/nextRetryAt: backoff persistido del bloqueo de
+  // YouTube (YOUTUBE_BOT_CHECK). Reintentar en bucle lo alarga;
+  // la app deshabilita esas reparaciones hasta nextRetryAt.
+  lastFailure: {
+    at: number;
+    reasonCode: string;
+    attempts?: number;
+    nextRetryAt?: number | null;
+  } | null;
   // true: ya no está en el origen remoto (o nunca estuvo) pero el
   // archivo local se conserva. Nunca se borra por esto.
   localOnly: boolean;
@@ -102,6 +110,8 @@ const sanitizeTrack = (raw: unknown): ManifestTrack | null => {
     ? {
         at: num(raw.lastFailure.at) ?? 0,
         reasonCode: str(raw.lastFailure.reasonCode) ?? 'unknown',
+        attempts: Math.max(1, Math.floor(num(raw.lastFailure.attempts) ?? 1)),
+        nextRetryAt: num(raw.lastFailure.nextRetryAt),
       }
     : null;
   return {
@@ -386,9 +396,183 @@ export type CareIssue = {
   title: string;
   detail: string;
   action: RepairActionType | null;
+  // Motivo del último intento fallido (reasonCode del servidor),
+  // ya fusionado en esta tarjeta: una canción, una tarjeta.
+  reasonCode: string | null;
+  // Bloqueo temporal de YouTube: hasta cuándo no se reintenta.
+  retryAt: number | null;
+  blocked: boolean;
 };
 
 export const LOW_BITRATE_KBPS = 96;
+
+// reasonCode exacto del contrato spo cuando YouTube pone el
+// bot-check al servidor de casa. Viaja por pista (track.reasonCode)
+// y por operación (job/operation reasonCode o errorCode).
+export const YOUTUBE_BOT_CHECK = 'YOUTUBE_BOT_CHECK';
+
+export const isBotCheck = (code: string | null | undefined): boolean =>
+  code === YOUTUBE_BOT_CHECK;
+
+// Espera antes de reintentar tras un bot-check. Insistir de
+// inmediato solo alarga el bloqueo: primera vez media hora y
+// luego escala si al reintentar sigue bloqueado.
+const BOT_CHECK_BACKOFF_MS = [
+  30 * 60_000,
+  60 * 60_000,
+  3 * 60 * 60_000,
+  6 * 60 * 60_000,
+  12 * 60 * 60_000,
+];
+
+export const botCheckBackoffMs = (attempts: number): number =>
+  BOT_CHECK_BACKOFF_MS[
+    Math.min(Math.max(1, Math.floor(attempts) || 1), BOT_CHECK_BACKOFF_MS.length) - 1
+  ];
+
+// Cuándo se puede reintentar una canción bloqueada. Manifiestos
+// viejos sin nextRetryAt se calculan desde el intento fallido.
+export const retryAtForFailure = (
+  failure: ManifestTrack['lastFailure'],
+): number | null => {
+  if (!failure || !isBotCheck(failure.reasonCode)) return null;
+  if (failure.nextRetryAt) return failure.nextRetryAt;
+  return failure.at + botCheckBackoffMs(failure.attempts ?? 1);
+};
+
+export const isRetryBlocked = (
+  failure: ManifestTrack['lastFailure'],
+  now: number,
+): boolean => {
+  const retryAt = retryAtForFailure(failure);
+  return retryAt !== null && retryAt > now;
+};
+
+// Registra un fallo nuevo conservando la escalada del backoff:
+// si ya venía bloqueada por bot-check y vuelve a fallar por lo
+// mismo, la espera crece; cualquier otro motivo reinicia.
+export const failureRecord = (
+  prev: ManifestTrack['lastFailure'],
+  reasonCode: string,
+  now: number,
+): NonNullable<ManifestTrack['lastFailure']> => {
+  if (!isBotCheck(reasonCode)) {
+    return { at: now, reasonCode, attempts: 1, nextRetryAt: null };
+  }
+  const attempts =
+    prev && isBotCheck(prev.reasonCode) ? (prev.attempts ?? 1) + 1 : 1;
+  return {
+    at: now,
+    reasonCode,
+    attempts,
+    nextRetryAt: now + botCheckBackoffMs(attempts),
+  };
+};
+
+// Motivo humano del último intento, para la tarjeta de Cuidado.
+// El bot-check se nombra como lo que es: un bloqueo temporal al
+// servidor de casa, no un problema de la playlist ni de la canción.
+export const failureDetail = (reasonCode: string | null): string => {
+  switch (reasonCode) {
+    case YOUTUBE_BOT_CHECK:
+      return 'YouTube bloqueó temporalmente las descargas del servidor de casa. No es un problema de la playlist: se espera y se reintenta más tarde.';
+    case 'not-found':
+      return 'El último intento no encontró una versión confiable.';
+    case 'wrong-version':
+      return 'El último intento encontró una versión distinta a la original.';
+    case 'import-failed':
+      return 'Se descargó, pero no se pudo guardar en la biblioteca.';
+    case 'rate-limited':
+      return 'Se alcanzó el límite de descargas por ahora; se reintenta en un rato.';
+    default:
+      return 'El último intento no se completó.';
+  }
+};
+
+const careKindPriority: Record<CareIssueKind, number> = {
+  'missing-audio': 0,
+  failed: 1,
+  'wrong-version': 2,
+  'low-quality': 3,
+  'missing-lyrics': 4,
+  'plain-lyrics': 5,
+  duplicate: 6,
+  'removed-from-remote': 7,
+  'local-only': 8,
+};
+
+// Una canción, una tarjeta por acción (o por tipo si no hay
+// acción): "falta el audio" y "el último intento falló" son el
+// mismo pendiente con su motivo, no dos pendientes. Sin esto,
+// 2 faltantes se volvían Cuidado (4) tras un Reparar fallido y
+// el conteo dejaba de cuadrar con Reparar todo.
+export const dedupeCareIssues = (issues: CareIssue[]): CareIssue[] => {
+  const byKey = new Map<string, CareIssue>();
+  for (const issue of issues) {
+    const key = issue.action
+      ? `${issue.songId}:${issue.action}`
+      : `${issue.songId}:${issue.kind}`;
+    const prev = byKey.get(key);
+    if (!prev) {
+      byKey.set(key, issue);
+      continue;
+    }
+    const winner =
+      careKindPriority[issue.kind] < careKindPriority[prev.kind] ? issue : prev;
+    const loser = winner === issue ? prev : issue;
+    const details = [winner.detail, loser.detail].filter(
+      (detail, index, all) => detail && all.indexOf(detail) === index,
+    );
+    byKey.set(key, {
+      ...winner,
+      detail: details.join(' '),
+      reasonCode: winner.reasonCode ?? loser.reasonCode,
+      retryAt:
+        winner.retryAt === null
+          ? loser.retryAt
+          : loser.retryAt === null
+            ? winner.retryAt
+            : Math.max(winner.retryAt, loser.retryAt),
+      blocked: winner.blocked || loser.blocked,
+    });
+  }
+  return [...byKey.values()];
+};
+
+// Acciones de Reparar todo desde las tarjetas ya deduplicadas:
+// el conteo del botón sale de aquí, igual que header y pestaña
+// salen de issues.length. blocked = en espera por bot-check.
+export type CareRepairSummary = {
+  actions: { songId: string; type: RepairActionType }[];
+  enabled: { songId: string; type: RepairActionType }[];
+  blockedCount: number;
+  retryAt: number | null;
+};
+
+export const careRepairSummary = (issues: CareIssue[]): CareRepairSummary => {
+  const seen = new Set<string>();
+  const actions: CareRepairSummary['actions'] = [];
+  const enabled: CareRepairSummary['actions'] = [];
+  let blockedCount = 0;
+  let retryAt: number | null = null;
+  for (const issue of issues) {
+    if (!issue.action) continue;
+    const key = `${issue.songId}:${issue.action}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const action = { songId: issue.songId, type: issue.action };
+    actions.push(action);
+    if (issue.blocked) {
+      blockedCount += 1;
+      if (issue.retryAt !== null) {
+        retryAt = retryAt === null ? issue.retryAt : Math.max(retryAt, issue.retryAt);
+      }
+    } else {
+      enabled.push(action);
+    }
+  }
+  return { actions, enabled, blockedCount, retryAt };
+};
 
 // Calcula los pendientes desde el manifiesto + presencia real de
 // archivos (presentFiles: fileName en minúsculas que el escaneo vio).
@@ -396,6 +580,11 @@ export const LOW_BITRATE_KBPS = 96;
 export const careIssues = (
   playlist: ManifestPlaylist,
   presentFiles: Set<string> | null,
+  now: number = Date.now(),
+  // Bloqueo de YouTube conocido por otra playlist/historial: es
+  // del servidor de casa, así que también frena descargar o
+  // reemplazar aquí (la letra no depende de YouTube).
+  globalRetryAt: number | null = null,
 ): CareIssue[] => {
   const issues: CareIssue[] = [];
   const byIdentity = new Map<string, ManifestTrack[]>();
@@ -406,45 +595,74 @@ export const careIssues = (
     byIdentity.set(key, list);
   }
 
+  const push = (
+    track: ManifestTrack,
+    kind: CareIssueKind,
+    detail: string,
+    action: RepairActionType | null,
+  ): void => {
+    // El motivo del último intento se pega a la tarjeta de la
+    // acción que falló (descargar/reemplazar), no crea otra.
+    const failure =
+      action === 'download-missing' ||
+      action === 'replace-audio' ||
+      kind === 'failed'
+        ? track.lastFailure
+        : null;
+    const ownRetryAt = failure ? retryAtForFailure(failure) : null;
+    const needsYouTube = action === 'download-missing' || action === 'replace-audio';
+    const retryAt =
+      needsYouTube && globalRetryAt !== null && globalRetryAt > now
+        ? Math.max(ownRetryAt ?? 0, globalRetryAt)
+        : ownRetryAt;
+    const blocked = retryAt !== null && retryAt > now;
+    issues.push({
+      kind,
+      songId: track.songId,
+      title: track.title,
+      detail: failure
+        ? `${detail} ${failureDetail(failure.reasonCode)}`
+        : blocked
+          ? `${detail} ${failureDetail(YOUTUBE_BOT_CHECK)}`
+          : detail,
+      action,
+      reasonCode: failure?.reasonCode ?? (blocked ? YOUTUBE_BOT_CHECK : null),
+      retryAt,
+      blocked,
+    });
+  };
+
   for (const track of playlist.tracks) {
     const filePresent =
       track.fileName !== null &&
       (presentFiles === null || presentFiles.has(track.fileName.toLowerCase()));
-    if (!track.localOnly && !filePresent) {
-      issues.push({
-        kind: 'missing-audio',
-        songId: track.songId,
-        title: track.title,
-        detail: 'Falta el audio en este dispositivo.',
-        action: 'download-missing',
-      });
+    const removed = track.removedFromRemoteAt !== null;
+    if (!track.localOnly && !removed && !filePresent) {
+      // Faltante + fallo anterior = una sola tarjeta con motivo.
+      push(track, 'missing-audio', 'Falta el audio en este dispositivo.', 'download-missing');
+    } else if (track.lastFailure && !filePresent && !removed) {
+      // Solo local sin archivo: no hay descarga que ofrecer desde
+      // el origen, pero el fallo se explica igual.
+      push(track, 'failed', 'Falta el audio en este dispositivo.', null);
     }
     if (filePresent && track.lyricsState === 'missing') {
-      issues.push({
-        kind: 'missing-lyrics',
-        songId: track.songId,
-        title: track.title,
-        detail: 'Sin letra.',
-        action: 'lyrics',
-      });
+      push(track, 'missing-lyrics', 'Sin letra.', 'lyrics');
     }
     if (filePresent && track.lyricsState === 'plain') {
-      issues.push({
-        kind: 'plain-lyrics',
-        songId: track.songId,
-        title: track.title,
-        detail: 'Letra sin sincronizar; se puede buscar la sincronizada.',
-        action: 'lyrics',
-      });
+      push(
+        track,
+        'plain-lyrics',
+        'Letra sin sincronizar; se puede buscar la sincronizada.',
+        'lyrics',
+      );
     }
-    if (track.lastDiff === 'wrong-version') {
-      issues.push({
-        kind: 'wrong-version',
-        songId: track.songId,
-        title: track.title,
-        detail: 'La revisión marcó una versión distinta a la original.',
-        action: 'replace-audio',
-      });
+    if (filePresent && track.lastDiff === 'wrong-version') {
+      push(
+        track,
+        'wrong-version',
+        'La revisión marcó una versión distinta a la original.',
+        'replace-audio',
+      );
     }
     const bitrate = track.quality?.bitrateKbps ?? null;
     if (
@@ -452,58 +670,53 @@ export const careIssues = (
       (track.lastDiff === 'low-quality' ||
         (bitrate !== null && bitrate > 0 && bitrate < LOW_BITRATE_KBPS))
     ) {
-      issues.push({
-        kind: 'low-quality',
-        songId: track.songId,
-        title: track.title,
-        detail:
-          bitrate !== null
-            ? `Calidad baja (${Math.round(bitrate)} kbps).`
-            : 'La revisión marcó calidad baja.',
-        action: 'replace-audio',
-      });
+      push(
+        track,
+        'low-quality',
+        bitrate !== null
+          ? `Calidad baja (${Math.round(bitrate)} kbps).`
+          : 'La revisión marcó calidad baja.',
+        'replace-audio',
+      );
     }
-    if (track.removedFromRemoteAt !== null) {
-      issues.push({
-        kind: 'removed-from-remote',
-        songId: track.songId,
-        title: track.title,
-        detail: 'Ya no está en la playlist de origen. El archivo se conserva.',
-        action: null,
-      });
+    if (removed) {
+      push(
+        track,
+        'removed-from-remote',
+        filePresent
+          ? 'Ya no está en la playlist de origen. El archivo se conserva.'
+          : 'Ya no está en la playlist de origen y falta el audio, así que no se puede descargar desde esta playlist.',
+        null,
+      );
     } else if (track.localOnly) {
-      issues.push({
-        kind: 'local-only',
-        songId: track.songId,
-        title: track.title,
-        detail: 'Solo está en este dispositivo; no aparece en el origen.',
-        action: null,
-      });
-    }
-    if (track.lastFailure && !filePresent) {
-      issues.push({
-        kind: 'failed',
-        songId: track.songId,
-        title: track.title,
-        detail: 'El último intento no se completó.',
-        action: 'download-missing',
-      });
+      push(
+        track,
+        'local-only',
+        'Solo está en este dispositivo; no aparece en el origen.',
+        null,
+      );
     }
   }
 
   for (const group of byIdentity.values()) {
-    if (group.length < 2) continue;
-    for (const track of group) {
+    // La misma canción repetida (mismo songId) no es una copia
+    // duplicada: es la misma tarjeta de siempre.
+    const distinct = [...new Map(group.map((t) => [t.songId, t])).values()];
+    if (distinct.length < 2) continue;
+    for (const track of distinct) {
       issues.push({
         kind: 'duplicate',
         songId: track.songId,
         title: track.title,
         detail: 'Hay más de una copia con el mismo título y artista.',
         action: null,
+        reasonCode: null,
+        retryAt: null,
+        blocked: false,
       });
     }
   }
-  return issues;
+  return dedupeCareIssues(issues);
 };
 
 // ── Contrato API v2 con spo (fixture compartida en tests/) ───────
@@ -697,11 +910,98 @@ export type HistoryEntry = {
   kind: OperationKind;
   playlistName: string;
   finishedAt: number;
-  status: 'done' | 'failed' | 'cancelled';
+  // 'partial': algo quedó listo y algo con problema. Nunca se
+  // pinta como éxito total (verde) aunque el job haya "terminado".
+  status: 'done' | 'partial' | 'failed' | 'cancelled';
   total: number;
   completed: number;
   failed: number;
   errorCode: string | null;
+};
+
+// Estado real de una entrada de historial. Entradas viejas
+// guardadas como 'done' con canciones con problema se leen como
+// parciales: el historial ya guardado también se corrige.
+export const historyStatusOf = (
+  entry: Pick<HistoryEntry, 'status' | 'failed' | 'errorCode'>,
+): HistoryEntry['status'] => {
+  if (entry.status === 'cancelled' || entry.status === 'failed') {
+    return entry.status;
+  }
+  if (
+    entry.status === 'partial' ||
+    entry.failed > 0 ||
+    entry.errorCode === 'OPERATION_PARTIAL' ||
+    isBotCheck(entry.errorCode)
+  ) {
+    return 'partial';
+  }
+  return 'done';
+};
+
+// Resultado de una operación terminada: si algo quedó listo y
+// algo falló es parcial, diga lo que diga el status del job
+// (done con fallos, o failed/OPERATION_PARTIAL con descargas).
+export const operationOutcomeStatus = (input: {
+  cancelled: boolean;
+  importFailed: boolean;
+  completed: number;
+  failed: number;
+  jobFailed: boolean;
+}): HistoryEntry['status'] => {
+  if (input.cancelled) return 'cancelled';
+  if (input.importFailed) return 'failed';
+  if (input.failed > 0) return input.completed > 0 ? 'partial' : 'failed';
+  return input.jobFailed ? 'failed' : 'done';
+};
+
+// reasonCode de la operación: el bot-check manda venga por pista,
+// por operación o como errorCode del job. Si no, el código del job.
+export const operationReasonCodeOf = (job: {
+  errorCode?: string | null;
+  reasonCode?: string | null;
+  operation?: { reasonCode?: string | null; errorCode?: string | null } | null;
+  tracks?: { status: string; reasonCode?: string | null }[];
+}): string | null => {
+  const codes = [
+    job.reasonCode,
+    job.operation?.reasonCode,
+    job.operation?.errorCode,
+    job.errorCode,
+    ...(job.tracks ?? [])
+      .filter((t) => t.status === 'failed')
+      .map((t) => t.reasonCode),
+  ];
+  if (codes.some((code) => isBotCheck(code))) return YOUTUBE_BOT_CHECK;
+  return job.errorCode ?? job.operation?.errorCode ?? job.reasonCode ?? null;
+};
+
+// Hasta cuándo dura el bloqueo de YouTube según lo que la app ya
+// sabe (manifiesto + historial): ninguna descarga nueva se lanza
+// antes, venga de la playlist que venga, porque el bloqueo es
+// del servidor de casa, no de una playlist.
+export const botCheckRetryAt = (
+  manifest: Manifest,
+  history: HistoryEntry[],
+  now: number,
+): number | null => {
+  let retryAt: number | null = null;
+  const consider = (value: number | null): void => {
+    if (value !== null && value > now) {
+      retryAt = retryAt === null ? value : Math.max(retryAt, value);
+    }
+  };
+  for (const playlist of manifest.playlists) {
+    for (const track of playlist.tracks) {
+      consider(retryAtForFailure(track.lastFailure));
+    }
+  }
+  for (const entry of history) {
+    if (isBotCheck(entry.errorCode)) {
+      consider(entry.finishedAt + botCheckBackoffMs(1));
+    }
+  }
+  return retryAt;
 };
 
 export const phaseLabel = (phase: OperationPhase): string => {
@@ -786,6 +1086,10 @@ export const humanError = (errorCode: string | null): string => {
       return 'Sin conexión con el servicio de descargas. Se revisa la conexión y se reintenta.';
     case 'rate-limited':
       return 'Se alcanzó el límite de descargas por ahora. Se reintenta en un rato.';
+    case YOUTUBE_BOT_CHECK:
+      return 'YouTube bloqueó temporalmente las descargas del servidor de casa. No es un problema de la playlist: se espera y se reintenta más tarde.';
+    case 'OPERATION_PARTIAL':
+      return 'Quedó parcial: algunas canciones no se pudieron bajar. El detalle está en Cuidado.';
     case 'invalid-url':
       return 'Ese link no es válido. Se pega un link de playlist, álbum o canción de Spotify.';
     case 'not-found':
@@ -853,7 +1157,9 @@ export const sanitizeHistory = (raw: unknown): HistoryEntry[] => {
       playlistName: str(entry.playlistName) ?? 'Playlist',
       finishedAt: num(entry.finishedAt) ?? 0,
       status:
-        entry.status === 'failed' || entry.status === 'cancelled'
+        entry.status === 'failed' ||
+        entry.status === 'cancelled' ||
+        entry.status === 'partial'
           ? entry.status
           : 'done',
       total: Math.max(0, Math.floor(num(entry.total) ?? 0)),
@@ -862,7 +1168,9 @@ export const sanitizeHistory = (raw: unknown): HistoryEntry[] => {
       errorCode: str(entry.errorCode),
     });
   }
-  return out.slice(0, 50);
+  return out
+    .map((entry) => ({ ...entry, status: historyStatusOf(entry) }))
+    .slice(0, 50);
 };
 
 // ── Invitación de emparejamiento ──────────────────────────────────

@@ -4,7 +4,7 @@
 // propuesta con emparejamiento único, conflictos a elegir y
 // resumen antes de confirmar; nada se mueve ni se borra.
 
-import React, { memo, useMemo, useState } from 'react';
+import React, { memo, useEffect, useMemo, useState } from 'react';
 import { FlatList, StyleSheet, Text, TextInput, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import * as Clipboard from 'expo-clipboard';
@@ -13,12 +13,20 @@ import type { Collection, Track } from '../types';
 import { useApp } from '../state/AppProvider';
 import { useOperations, type LinkProposal } from '../state/OperationsProvider';
 import {
+  careRepairSummary,
   findPlaylist,
+  isRetryBlocked,
   type CareIssue,
   type ManifestPlaylist,
   type RepairActionType,
 } from '../services/manifestCore';
 import { Cover, FocusPressable } from './ui';
+
+const formatTime = (at: number): string =>
+  new Date(at).toLocaleTimeString('es-MX', {
+    hour: 'numeric',
+    minute: '2-digit',
+  });
 
 const formatDate = (at: number | null): string => {
   if (!at) return 'sin revisión todavía';
@@ -88,26 +96,32 @@ export const PlaylistDetail = ({
   const [choices, setChoices] = useState<Record<string, string | null>>({});
   const [selectedTrack, setSelectedTrack] = useState<string | null>(null);
   const [busyLink, setBusyLink] = useState(false);
+  // Reloj lento para que la espera por bot-check se levante sola
+  // al llegar la hora, sin salir y volver a entrar.
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!ops.botCheckRetryAt || ops.botCheckRetryAt <= Date.now()) {
+      return undefined;
+    }
+    const timer = setInterval(() => setNow(Date.now()), 30_000);
+    return () => clearInterval(timer);
+  }, [ops.botCheckRetryAt]);
 
   const playlist: ManifestPlaylist | null = collection.playlistLocalId
     ? findPlaylist(app.manifest, collection.playlistLocalId)
     : null;
   const issues = useMemo(
-    () => (playlist ? ops.careFor(playlist) : []),
-    [ops, playlist],
+    () => (playlist ? ops.careFor(playlist, now) : []),
+    [ops, playlist, now],
   );
-  const repairActions = useMemo(() => {
-    const seen = new Set<string>();
-    const actions: { songId: string; type: RepairActionType }[] = [];
-    for (const issue of issues) {
-      if (!issue.action) continue;
-      const key = `${issue.songId}:${issue.action}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      actions.push({ songId: issue.songId, type: issue.action });
-    }
-    return actions;
-  }, [issues]);
+  // Header, pestaña y Reparar todo cuentan desde las mismas
+  // tarjetas deduplicadas: una canción, un pendiente.
+  const repair = useMemo(() => careRepairSummary(issues), [issues]);
+  const repairActions = repair.actions;
+  const botRetryAt =
+    ops.botCheckRetryAt !== null && ops.botCheckRetryAt > now
+      ? ops.botCheckRetryAt
+      : null;
 
   const tracks = collection.tracks;
   const withLyrics = tracks.filter((t) => t.lyricsUri).length;
@@ -186,6 +200,12 @@ export const PlaylistDetail = ({
           ) : playlist?.linked ? (
             <Text style={styles.okBadge}>Sin pendientes de cuidado</Text>
           ) : null}
+          {botRetryAt !== null ? (
+            <Text style={styles.careBadge}>
+              Descargas en pausa: YouTube bloqueó temporalmente el servidor
+              de casa. Se reintenta desde las {formatTime(botRetryAt)}.
+            </Text>
+          ) : null}
         </View>
       </View>
 
@@ -210,10 +230,17 @@ export const PlaylistDetail = ({
         </FocusPressable>
         {playlist?.linked ? (
           <FocusPressable
-            style={[styles.secondaryBtn, activeHere && styles.btnDisabled]}
+            style={[
+              styles.secondaryBtn,
+              (activeHere || botRetryAt !== null) && styles.btnDisabled,
+            ]}
             onPress={() => ops.refreshPlaylist(playlist.localId)}
-            disabled={activeHere}
-            accessibilityLabel="Buscar canciones nuevas en el origen"
+            disabled={activeHere || botRetryAt !== null}
+            accessibilityLabel={
+              botRetryAt !== null
+                ? `Buscar nuevas en pausa hasta las ${formatTime(botRetryAt)} por bloqueo temporal de YouTube`
+                : 'Buscar canciones nuevas en el origen'
+            }
           >
             <Ionicons name="refresh" size={20} color={colors.accent} />
             <Text style={styles.secondaryBtnText}>
@@ -375,7 +402,7 @@ export const PlaylistDetail = ({
     return (
       <FlatList
         data={issues}
-        keyExtractor={(item, index) => `${item.songId}:${item.kind}:${index}`}
+        keyExtractor={(item) => `${item.songId}:${item.kind}:${item.action ?? ''}`}
         contentContainerStyle={styles.list}
         ListHeaderComponent={
           <>
@@ -386,6 +413,27 @@ export const PlaylistDetail = ({
                   ? `Última revisión: ${formatDate(playlist.lastCheckedAt)}. Reparar descarga solo lo pedido y guarda respaldo de lo que reemplaza.`
                   : 'Sin vínculo no hay revisión remota. Solo se muestran pendientes locales cuando la playlist se vincula.'}
               </Text>
+              {issues.length > 0 ? (
+                <Text style={styles.help}>
+                  {issues.length}{' '}
+                  {issues.length === 1 ? 'pendiente' : 'pendientes'} ·{' '}
+                  {repairActions.length}{' '}
+                  {repairActions.length === 1 ? 'reparable' : 'reparables'}
+                  {repair.blockedCount > 0
+                    ? ` · ${repair.blockedCount} en espera por el bloqueo temporal de YouTube`
+                    : ''}
+                  .
+                </Text>
+              ) : null}
+              {repair.blockedCount > 0 && repair.retryAt !== null ? (
+                <Text style={styles.waitText} accessibilityLiveRegion="polite">
+                  YouTube bloqueó temporalmente las descargas del servidor de
+                  casa; no es un problema de la playlist. Esas reparaciones
+                  se habilitan a las {formatTime(repair.retryAt)}: insistir
+                  antes solo alarga el bloqueo. Revisar y buscar letra sí se
+                  puede.
+                </Text>
+              ) : null}
               {playlist?.linked ? (
                 <View style={styles.actions}>
                   <FocusPressable
@@ -399,13 +447,25 @@ export const PlaylistDetail = ({
                   </FocusPressable>
                   {repairActions.length > 0 ? (
                     <FocusPressable
-                      style={[styles.primaryBtn, activeHere && styles.btnDisabled]}
-                      onPress={() => ops.repairPlaylist(playlist.localId, repairActions)}
-                      disabled={activeHere}
-                      accessibilityLabel={`Reparar ${repairActions.length} pendientes`}
+                      style={[
+                        styles.primaryBtn,
+                        (activeHere || repair.enabled.length === 0) &&
+                          styles.btnDisabled,
+                      ]}
+                      onPress={() =>
+                        ops.repairPlaylist(playlist.localId, repair.enabled)
+                      }
+                      disabled={activeHere || repair.enabled.length === 0}
+                      accessibilityLabel={
+                        repair.enabled.length === 0 && repair.retryAt !== null
+                          ? `Reparar todo en espera hasta las ${formatTime(repair.retryAt)} por bloqueo temporal de YouTube`
+                          : `Reparar ${repair.enabled.length} de ${repairActions.length} pendientes`
+                      }
                     >
                       <Text style={styles.primaryBtnText}>
-                        Reparar todo ({repairActions.length})
+                        {repair.blockedCount > 0 && repair.enabled.length > 0
+                          ? `Reparar todo (${repair.enabled.length} de ${repairActions.length})`
+                          : `Reparar todo (${repairActions.length})`}
                       </Text>
                     </FocusPressable>
                   ) : null}
@@ -459,6 +519,9 @@ export const PlaylistDetail = ({
       renderItem={({ item, index }) => {
         const manifestTrack = playlist?.tracks.find((t) => t.songId === item.songId);
         const expanded = selectedTrack === item.id;
+        const downloadBlocked =
+          botRetryAt !== null ||
+          isRetryBlocked(manifestTrack?.lastFailure ?? null, now);
         return (
           <View style={styles.rowWrap}>
             <View style={[styles.row, app.current?.id === item.id && styles.rowCurrent]}>
@@ -523,23 +586,31 @@ export const PlaylistDetail = ({
                       <Text style={styles.smallBtnText}>Buscar letra</Text>
                     </FocusPressable>
                     <FocusPressable
-                      style={styles.smallBtn}
+                      style={[styles.smallBtn, downloadBlocked && styles.btnDisabled]}
                       onPress={() =>
                         trackAction(item.songId as string, 'download-missing')
                       }
+                      disabled={downloadBlocked}
                       accessibilityLabel={`Volver a descargar ${item.title}`}
                     >
                       <Text style={styles.smallBtnText}>Volver a descargar</Text>
                     </FocusPressable>
                     <FocusPressable
-                      style={styles.smallBtn}
+                      style={[styles.smallBtn, downloadBlocked && styles.btnDisabled]}
                       onPress={() =>
                         trackAction(item.songId as string, 'replace-audio')
                       }
+                      disabled={downloadBlocked}
                       accessibilityLabel={`No es la versión correcta: reemplazar ${item.title}`}
                     >
                       <Text style={styles.smallBtnText}>No es la versión</Text>
                     </FocusPressable>
+                    {downloadBlocked && botRetryAt !== null ? (
+                      <Text style={styles.waitText}>
+                        Descarga en pausa hasta las {formatTime(botRetryAt)} por
+                        el bloqueo temporal de YouTube.
+                      </Text>
+                    ) : null}
                   </>
                 ) : (
                   <Text style={styles.help}>
@@ -596,20 +667,34 @@ const CareRow = memo(
           {issue.title}
         </Text>
         <Text style={styles.help}>{issue.detail}</Text>
+        {issue.blocked && issue.retryAt !== null ? (
+          <Text style={styles.waitText}>
+            En espera hasta las {formatTime(issue.retryAt)}.
+          </Text>
+        ) : null}
       </View>
       {onAction ? (
         <FocusPressable
-          style={[styles.smallBtn, disabled && styles.btnDisabled]}
+          style={[
+            styles.smallBtn,
+            (disabled || issue.blocked) && styles.btnDisabled,
+          ]}
           onPress={onAction}
-          disabled={disabled}
-          accessibilityLabel={`Reparar ${issue.title}: ${issue.detail}`}
+          disabled={disabled || issue.blocked}
+          accessibilityLabel={
+            issue.blocked && issue.retryAt !== null
+              ? `${issue.title} en espera hasta las ${formatTime(issue.retryAt)} por bloqueo temporal de YouTube`
+              : `Reparar ${issue.title}: ${issue.detail}`
+          }
         >
           <Text style={styles.smallBtnText}>
-            {issue.action === 'lyrics'
-              ? 'Letra'
-              : issue.action === 'replace-audio'
-                ? 'Reemplazar'
-                : 'Descargar'}
+            {issue.blocked
+              ? 'En espera'
+              : issue.action === 'lyrics'
+                ? 'Letra'
+                : issue.action === 'replace-audio'
+                  ? 'Reemplazar'
+                  : 'Descargar'}
           </Text>
         </FocusPressable>
       ) : null}
@@ -725,6 +810,7 @@ const styles = StyleSheet.create({
   tabText: { color: colors.muted, fontWeight: '800', fontSize: sizes.bodyFont },
   tabTextSelected: { color: colors.text },
   careHead: { gap: spacing.xs, marginBottom: spacing.sm },
+  waitText: { color: colors.warn, fontSize: sizes.smallFont, lineHeight: isTV ? 22 : 18 },
   careRow: {
     flexDirection: 'row',
     alignItems: 'center',

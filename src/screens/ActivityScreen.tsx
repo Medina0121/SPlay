@@ -12,7 +12,9 @@ import { useOperations } from '../state/OperationsProvider';
 import {
   estimateEtaSec,
   formatEta,
+  historyStatusOf,
   humanError,
+  isBotCheck,
   operationKindLabel,
   phaseLabel,
   type HistoryEntry,
@@ -28,41 +30,56 @@ const formatWhen = (at: number): string =>
     minute: '2-digit',
   });
 
-const HistoryRow = memo(({ item }: { item: HistoryEntry }): React.JSX.Element => (
-  <View style={styles.historyRow}>
-    <Ionicons
-      name={
-        item.status === 'done'
-          ? 'checkmark-circle'
-          : item.status === 'cancelled'
-            ? 'close-circle-outline'
-            : 'alert-circle-outline'
-      }
-      size={24}
-      color={
-        item.status === 'done'
-          ? colors.ok
-          : item.status === 'cancelled'
-            ? colors.muted
-            : colors.danger
-      }
-    />
-    <View style={styles.historyMeta}>
-      <Text style={styles.historyTitle} numberOfLines={1}>
-        {operationKindLabel(item.kind)} · {item.playlistName}
-      </Text>
-      <Text style={styles.help}>
-        {item.status === 'done'
-          ? `${item.completed} de ${item.total} listas${item.failed > 0 ? ` · ${item.failed} con problema` : ''}`
-          : item.status === 'cancelled'
-            ? 'Cancelada; lo guardado se conserva.'
-            : humanError(item.errorCode)}
-        {' · '}
-        {formatWhen(item.finishedAt)}
-      </Text>
+const HistoryRow = memo(({ item }: { item: HistoryEntry }): React.JSX.Element => {
+  // Parcial jamás en verde: algo listo y algo con problema se
+  // pinta ámbar, también en entradas viejas guardadas como done.
+  const status = historyStatusOf(item);
+  return (
+    <View style={styles.historyRow}>
+      <Ionicons
+        name={
+          status === 'done'
+            ? 'checkmark-circle'
+            : status === 'partial'
+              ? 'alert-circle'
+              : status === 'cancelled'
+                ? 'close-circle-outline'
+                : 'alert-circle-outline'
+        }
+        size={24}
+        color={
+          status === 'done'
+            ? colors.ok
+            : status === 'partial'
+              ? colors.warn
+              : status === 'cancelled'
+                ? colors.muted
+                : colors.danger
+        }
+      />
+      <View style={styles.historyMeta}>
+        <Text style={styles.historyTitle} numberOfLines={1}>
+          {operationKindLabel(item.kind)} · {item.playlistName}
+        </Text>
+        <Text style={styles.help}>
+          {status === 'done'
+            ? `${item.completed} de ${item.total} listas`
+            : status === 'partial'
+              ? `Parcial: ${item.completed} de ${item.total} listas · ${item.failed} con problema${
+                  isBotCheck(item.errorCode)
+                    ? ' · YouTube bloqueó temporalmente las descargas del servidor de casa; se reintenta más tarde desde Cuidado'
+                    : ''
+                }`
+              : status === 'cancelled'
+                ? 'Cancelada; lo guardado se conserva.'
+                : humanError(item.errorCode)}
+          {' · '}
+          {formatWhen(item.finishedAt)}
+        </Text>
+      </View>
     </View>
-  </View>
-));
+  );
+});
 HistoryRow.displayName = 'HistoryRow';
 
 export const ActivityScreen = (): React.JSX.Element => {
@@ -75,10 +92,14 @@ export const ActivityScreen = (): React.JSX.Element => {
   const active = ops.active;
 
   useEffect(() => {
-    if (!active) return undefined;
+    if (!active && !ops.botCheckRetryAt) return undefined;
     const timer = setInterval(() => setNow(Date.now()), 5000);
     return () => clearInterval(timer);
-  }, [active]);
+  }, [active, ops.botCheckRetryAt]);
+  const botRetryAt =
+    ops.botCheckRetryAt !== null && ops.botCheckRetryAt > now
+      ? ops.botCheckRetryAt
+      : null;
 
   const paste = async (): Promise<void> => {
     const text = await Clipboard.getStringAsync().catch(() => '');
@@ -196,19 +217,46 @@ export const ActivityScreen = (): React.JSX.Element => {
             Ese link no parece de Spotify. Se pega un link de playlist, álbum o canción.
           </Text>
         ) : null}
+        {botRetryAt !== null ? (
+          <Text style={styles.waitText} accessibilityLiveRegion="polite">
+            YouTube bloqueó temporalmente las descargas del servidor de casa;
+            no es un problema de la playlist. Se reintenta desde las{' '}
+            {new Date(botRetryAt).toLocaleTimeString('es-MX', {
+              hour: 'numeric',
+              minute: '2-digit',
+            })}
+            : insistir antes solo alarga el bloqueo.
+          </Text>
+        ) : null}
         <FocusPressable
           style={[
             styles.primaryBtn,
-            (!kind || active !== null || ops.serverMode === 'unpaired') &&
+            (!kind ||
+              active !== null ||
+              ops.serverMode === 'unpaired' ||
+              botRetryAt !== null) &&
               styles.btnDisabled,
           ]}
           onPress={start}
-          disabled={!kind || active !== null || ops.serverMode === 'unpaired'}
-          accessibilityLabel="Empezar la descarga"
+          disabled={
+            !kind ||
+            active !== null ||
+            ops.serverMode === 'unpaired' ||
+            botRetryAt !== null
+          }
+          accessibilityLabel={
+            botRetryAt !== null
+              ? 'Descarga en pausa por bloqueo temporal de YouTube'
+              : 'Empezar la descarga'
+          }
         >
           <Ionicons name="download" size={20} color={colors.black} />
           <Text style={styles.primaryBtnText}>
-            {active ? 'Hay una operación en curso' : 'Descargar'}
+            {active
+              ? 'Hay una operación en curso'
+              : botRetryAt !== null
+                ? 'En espera por bloqueo de YouTube'
+                : 'Descargar'}
           </Text>
         </FocusPressable>
       </View>
@@ -313,6 +361,7 @@ const styles = StyleSheet.create({
   dot: { width: 12, height: 12, borderRadius: 6 },
   help: { color: colors.muted, fontSize: sizes.smallFont, lineHeight: isTV ? 22 : 18, flexShrink: 1 },
   error: { color: colors.danger, fontSize: sizes.smallFont },
+  waitText: { color: colors.warn, fontSize: sizes.smallFont, lineHeight: isTV ? 22 : 18 },
   iconBtn: {
     width: sizes.touchMin,
     height: sizes.touchMin,

@@ -8,6 +8,16 @@ import {
   upsertPlaylist,
   matchLocalToRemote,
   careIssues,
+  careRepairSummary,
+  dedupeCareIssues,
+  failureRecord,
+  botCheckBackoffMs,
+  botCheckRetryAt,
+  historyStatusOf,
+  operationOutcomeStatus,
+  operationReasonCodeOf,
+  sanitizeHistory,
+  YOUTUBE_BOT_CHECK,
   knownTracksPayload,
   estimateEtaSec,
   encodeInvite,
@@ -199,4 +209,151 @@ test('errores humanos y operación saneada', () => {
   });
   assert.equal(op.kind, 'refresh');
   assert.equal(op.total, 3);
+});
+
+
+test('cuidado: faltante + fallo bot-check es una tarjeta, conteos cuadran', () => {
+  // Evidencia: playlist de 7, 5 presentes, faltan 2. Reparar todo
+  // (2) falló por bot-check y Cuidado pasó a (4) duplicando cada
+  // canción: Falta audio + último intento. Debe seguir en (2).
+  const now = 1_000_000;
+  const present = new Set();
+  const tracks = [];
+  for (let i = 1; i <= 5; i += 1) {
+    tracks.push(track({ songId: `ok${i}`, title: `Lista ${i}`, fileName: `A - Lista ${i}.opus` }));
+    present.add(`a - lista ${i}.opus`);
+  }
+  for (let i = 1; i <= 2; i += 1) {
+    tracks.push(track({
+      songId: `falta${i}`,
+      title: `Falta ${i}`,
+      fileName: null,
+      lyricsState: 'unknown',
+      lastFailure: failureRecord(null, YOUTUBE_BOT_CHECK, now),
+    }));
+  }
+  const issues = careIssues(playlist({ tracks }), present, now + 1000);
+  assert.equal(issues.length, 2);
+  assert.ok(issues.every((i) => i.kind === 'missing-audio'));
+  assert.ok(issues.every((i) => i.reasonCode === YOUTUBE_BOT_CHECK));
+  assert.match(issues[0].detail, /Falta el audio/);
+  assert.match(issues[0].detail, /YouTube bloqueó temporalmente/);
+  assert.match(issues[0].detail, /No es un problema de la playlist/);
+  assert.ok(issues.every((i) => i.blocked));
+  const repair = careRepairSummary(issues);
+  assert.equal(repair.actions.length, 2);
+  assert.equal(repair.enabled.length, 0);
+  assert.equal(repair.blockedCount, 2);
+  assert.equal(repair.retryAt, now + botCheckBackoffMs(1));
+  // Al llegar la hora se habilita sola, sin borrar el motivo.
+  const later = careIssues(playlist({ tracks }), present, repair.retryAt + 1);
+  assert.equal(later.length, 2);
+  assert.ok(later.every((i) => !i.blocked));
+  assert.equal(careRepairSummary(later).enabled.length, 2);
+});
+
+test('cuidado: dedupe por songId+acción y fallo genérico fusionado', () => {
+  const pl = playlist({
+    tracks: [
+      track({
+        songId: '1', fileName: null, lyricsState: 'unknown',
+        lastFailure: { at: 5, reasonCode: 'not-found' },
+      }),
+      // Misma canción repetida en el manifiesto: una tarjeta.
+      track({
+        songId: '1', fileName: null, lyricsState: 'unknown',
+        lastFailure: { at: 5, reasonCode: 'not-found' },
+      }),
+    ],
+  });
+  const issues = careIssues(pl, new Set(), 1000);
+  assert.equal(issues.length, 1);
+  assert.match(issues[0].detail, /versión confiable/);
+  assert.equal(issues[0].blocked, false);
+  const deduped = dedupeCareIssues([
+    { kind: 'failed', songId: '9', title: 'X', detail: 'El último intento no se completó.', action: 'download-missing', reasonCode: 'unknown', retryAt: null, blocked: false },
+    { kind: 'missing-audio', songId: '9', title: 'X', detail: 'Falta el audio.', action: 'download-missing', reasonCode: null, retryAt: null, blocked: false },
+  ]);
+  assert.equal(deduped.length, 1);
+  assert.equal(deduped[0].kind, 'missing-audio');
+});
+
+test('bot-check: backoff persistido escala y frena otras playlists', () => {
+  const first = failureRecord(null, YOUTUBE_BOT_CHECK, 0);
+  assert.equal(first.nextRetryAt, 30 * 60_000);
+  const second = failureRecord(first, YOUTUBE_BOT_CHECK, first.nextRetryAt);
+  assert.equal(second.attempts, 2);
+  assert.equal(second.nextRetryAt, first.nextRetryAt + 60 * 60_000);
+  assert.equal(failureRecord(second, 'not-found', 10).nextRetryAt, null);
+  // Manifiesto viejo sin nextRetryAt: se calcula del intento.
+  const manifest = {
+    version: 1, updatedAt: 0,
+    playlists: [playlist({
+      tracks: [track({ lastFailure: { at: 0, reasonCode: YOUTUBE_BOT_CHECK } })],
+    })],
+  };
+  assert.equal(botCheckRetryAt(manifest, [], 1000), 30 * 60_000);
+  assert.equal(botCheckRetryAt(manifest, [], 30 * 60_000 + 1), null);
+  // El historial con bot-check también marca la espera global.
+  const history = [{
+    clientOperationId: 'op', kind: 'repair', playlistName: 'Banda',
+    finishedAt: 0, status: 'partial', total: 7, completed: 5, failed: 2,
+    errorCode: YOUTUBE_BOT_CHECK,
+  }];
+  assert.equal(botCheckRetryAt(emptyManifest(0), history, 1000), 30 * 60_000);
+  // Otra playlist sin fallos propios: descargar queda en espera,
+  // pero la letra no depende de YouTube.
+  const other = playlist({
+    tracks: [
+      track({ songId: 'm', title: 'Falta', fileName: null, lyricsState: 'unknown' }),
+      track({ songId: 'l', title: 'Sin letra', fileName: 'A - Sin letra.opus', lyricsState: 'missing' }),
+    ],
+  });
+  const issues = careIssues(other, new Set(['a - sin letra.opus']), 1000, 30 * 60_000);
+  const missing = issues.find((i) => i.songId === 'm');
+  const lyrics = issues.find((i) => i.songId === 'l');
+  assert.equal(missing.blocked, true);
+  assert.equal(missing.reasonCode, YOUTUBE_BOT_CHECK);
+  assert.equal(lyrics.blocked, false);
+  assert.deepEqual(careRepairSummary(issues).enabled, [{ songId: 'l', type: 'lyrics' }]);
+});
+
+test('historial: parcial no es éxito total, ni el ya guardado', () => {
+  assert.equal(operationOutcomeStatus({
+    cancelled: false, importFailed: false, completed: 5, failed: 2, jobFailed: false,
+  }), 'partial');
+  assert.equal(operationOutcomeStatus({
+    cancelled: false, importFailed: false, completed: 5, failed: 2, jobFailed: true,
+  }), 'partial');
+  assert.equal(operationOutcomeStatus({
+    cancelled: false, importFailed: false, completed: 0, failed: 2, jobFailed: true,
+  }), 'failed');
+  assert.equal(operationOutcomeStatus({
+    cancelled: false, importFailed: false, completed: 7, failed: 0, jobFailed: false,
+  }), 'done');
+  // Entrada vieja en verde con 2 con problema: se lee parcial.
+  const saved = sanitizeHistory([{
+    clientOperationId: 'op1', kind: 'repair', playlistName: 'Banda',
+    finishedAt: 1, status: 'done', total: 7, completed: 5, failed: 2,
+    errorCode: 'OPERATION_PARTIAL',
+  }]);
+  assert.equal(saved[0].status, 'partial');
+  assert.equal(historyStatusOf({ status: 'done', failed: 0, errorCode: null }), 'done');
+  assert.match(humanError(YOUTUBE_BOT_CHECK), /bloqueó temporalmente/);
+  assert.match(humanError(YOUTUBE_BOT_CHECK), /No es un problema de la playlist/);
+});
+
+test('contrato: reasonCode bot-check por pista u operación manda', () => {
+  assert.equal(operationReasonCodeOf({
+    errorCode: 'OPERATION_PARTIAL',
+    tracks: [{ status: 'failed', reasonCode: YOUTUBE_BOT_CHECK }],
+  }), YOUTUBE_BOT_CHECK);
+  assert.equal(operationReasonCodeOf({
+    operation: { reasonCode: YOUTUBE_BOT_CHECK }, tracks: [],
+  }), YOUTUBE_BOT_CHECK);
+  assert.equal(operationReasonCodeOf({ reasonCode: YOUTUBE_BOT_CHECK }), YOUTUBE_BOT_CHECK);
+  assert.equal(operationReasonCodeOf({
+    errorCode: 'OPERATION_PARTIAL',
+    tracks: [{ status: 'failed', reasonCode: 'not-found' }],
+  }), 'OPERATION_PARTIAL');
 });

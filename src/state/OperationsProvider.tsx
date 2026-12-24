@@ -20,7 +20,10 @@ import React, {
 } from 'react';
 import { useApp } from './AppProvider';
 import {
+  botCheckRetryAt,
   careIssues,
+  failureRecord,
+  isBotCheck,
   findPlaylist,
   findPlaylistByFolder,
   findPlaylistBySource,
@@ -29,6 +32,8 @@ import {
   operationPhaseFromServer,
   serverLyricsStateToLocal,
   matchLocalToRemote,
+  operationOutcomeStatus,
+  operationReasonCodeOf,
   sanitizeFolderName,
   serverModeForProbe,
   upsertPlaylist,
@@ -113,7 +118,9 @@ type OperationsState = {
     proposal: LinkProposal,
     choices: Record<string, string | null>,
   ) => Promise<void>;
-  careFor: (playlist: ManifestPlaylist) => CareIssue[];
+  careFor: (playlist: ManifestPlaylist, now?: number) => CareIssue[];
+  // Fin del bloqueo temporal de YouTube, si sigue vigente.
+  botCheckRetryAt: number | null;
   presentFilesFor: (playlist: ManifestPlaylist) => Set<string>;
 };
 
@@ -158,6 +165,7 @@ export const OperationsProvider = ({
   const cleanupRef = useRef<(() => void) | null>(null);
   const finishingRef = useRef<string | null>(null);
   const recoveredRef = useRef(false);
+  const historyRef = useRef<HistoryEntry[]>([]);
   const appRef = useRef(app);
   useEffect(() => {
     appRef.current = app;
@@ -181,6 +189,7 @@ export const OperationsProvider = ({
   const pushHistory = useCallback((entry: HistoryEntry): void => {
     setHistory((prev) => {
       const next = [entry, ...prev.filter((h) => h.clientOperationId !== entry.clientOperationId)].slice(0, 50);
+      historyRef.current = next;
       saveHistory(next).catch(() => undefined);
       return next;
     });
@@ -244,10 +253,23 @@ export const OperationsProvider = ({
   );
 
   const careFor = useCallback(
-    (playlist: ManifestPlaylist): CareIssue[] =>
-      careIssues(playlist, presentFilesFor(playlist)),
+    (playlist: ManifestPlaylist, now: number = Date.now()): CareIssue[] =>
+      careIssues(
+        playlist,
+        presentFilesFor(playlist),
+        now,
+        botCheckRetryAt(appRef.current.manifest, historyRef.current, now),
+      ),
     [presentFilesFor],
   );
+
+  const [nowTick, setNowTick] = useState(() => Date.now());
+  const botRetryAt = botCheckRetryAt(app.manifest, history, nowTick);
+  useEffect(() => {
+    if (botRetryAt === null) return undefined;
+    const timer = setInterval(() => setNowTick(Date.now()), 30_000);
+    return () => clearInterval(timer);
+  }, [botRetryAt]);
 
   // ── Manifiesto desde un job terminado ───────────────────────────
   const applyJobToManifest = useCallback(
@@ -308,6 +330,7 @@ export const OperationsProvider = ({
         if (result.songId) importedBySong.set(result.songId, result);
         importedByTitle.set(result.title.toLowerCase(), result);
       }
+      const operationReason = operationReasonCodeOf(job);
       const remoteSongIds = new Set<string>();
       const tracksBySong = new Map(playlist.tracks.map((t) => [t.songId, t]));
 
@@ -366,14 +389,40 @@ export const OperationsProvider = ({
             : (prev?.quality ?? null),
           addedAt: prev?.addedAt ?? (result?.fileName ? now : null),
           lastCheckedAt: now,
-          lastFailure:
-            jobTrack.status === 'failed' || result?.status === 'failed'
-              ? {
-                  at: now,
-                  reasonCode:
-                    result?.errorCode ?? jobTrack.reasonCode ?? 'not-found',
-                }
-              : null,
+          // Fallo nuevo: motivo exacto (bot-check manda) con su
+          // backoff. Éxito real lo limpia. Una revisión (check)
+          // que solo confirma que falta NO borra el bloqueo ni
+          // el motivo anterior.
+          lastFailure: (() => {
+            if (jobTrack.status === 'failed' || result?.status === 'failed') {
+              // Bot-check de la pista, o de la operación si esta
+              // pista falló en el servidor. Un fallo de importación
+              // local no se disfraza de bot-check ajeno.
+              const botCode = isBotCheck(jobTrack.reasonCode)
+                ? jobTrack.reasonCode
+                : jobTrack.status === 'failed' && isBotCheck(operationReason)
+                  ? operationReason
+                  : null;
+              const reasonCode =
+                botCode ??
+                result?.errorCode ??
+                jobTrack.reasonCode ??
+                (operationReason !== 'OPERATION_PARTIAL'
+                  ? operationReason
+                  : null) ??
+                'not-found';
+              return failureRecord(prev?.lastFailure ?? null, reasonCode, now);
+            }
+            const presentNow = Boolean(result?.fileName ?? prev?.fileName);
+            const succeeded =
+              result?.status === 'imported' ||
+              result?.status === 'replaced' ||
+              ((jobTrack.status === 'ok' ||
+                jobTrack.status === 'present' ||
+                jobTrack.status === 'skipped') &&
+                presentNow);
+            return succeeded ? null : (prev?.lastFailure ?? null);
+          })(),
           localOnly: false,
           removedFromRemoteAt: null,
           lastDiff: diff,
@@ -438,6 +487,8 @@ export const OperationsProvider = ({
       const partialJob = job.errorCode === 'OPERATION_PARTIAL';
       const failedJob =
         (job.status === 'failed' || job.status === 'error') && !partialJob;
+      const operationReason = operationReasonCodeOf(job);
+      const botBlocked = isBotCheck(operationReason);
       let imported: ImportedTrackResult[] = [];
       let importFailed = false;
 
@@ -485,20 +536,27 @@ export const OperationsProvider = ({
       const importedCount = imported.filter(
         (r) => r.status === 'imported' || r.status === 'replaced',
       ).length;
-      const status: HistoryEntry['status'] = cancelled
-        ? 'cancelled'
-        : failedJob || importFailed
-          ? 'failed'
-          : 'done';
+      const completed = Math.max(counts.completed, importedCount);
+      // Parcial honesto: algo listo y algo con problema jamás se
+      // guarda como éxito total, aunque el job diga done.
+      const status = operationOutcomeStatus({
+        cancelled,
+        importFailed,
+        completed,
+        failed: counts.failed,
+        jobFailed: failedJob,
+      });
       const errorCode = cancelled
         ? 'cancelled'
         : importFailed
           ? 'import-failed'
-          : failedJob
-            ? (job.errorCode ?? 'unknown')
-            : partialJob
+          : botBlocked
+            ? operationReason
+            : status === 'partial'
               ? 'OPERATION_PARTIAL'
-              : null;
+              : failedJob
+                ? (job.errorCode ?? operationReason ?? 'unknown')
+                : null;
       pushHistory({
         clientOperationId: op.clientOperationId,
         kind: op.kind,
@@ -506,7 +564,10 @@ export const OperationsProvider = ({
         finishedAt: Date.now(),
         status,
         total: counts.total,
-        completed: op.kind === 'check' ? counts.total : Math.max(counts.completed, importedCount),
+        // Revisión sin fallos: se revisó todo, aunque falten
+        // canciones (eso vive en Cuidado, no es un parcial).
+        completed:
+          op.kind === 'check' && counts.failed === 0 ? counts.total : completed,
         failed: counts.failed,
         errorCode,
       });
@@ -516,14 +577,25 @@ export const OperationsProvider = ({
         setMessage(
           op.kind === 'check'
             ? `Revisión lista: ${playlist?.name ?? op.playlistName}. El detalle está en Cuidado.`
-            : partialJob
-              ? `${playlist?.name ?? op.playlistName} quedó casi lista: ${counts.failed} canción(es) no se pudieron bajar. El detalle está en Cuidado.`
-              : `${playlist?.name ?? op.playlistName} lista en la biblioteca.`,
+            : `${playlist?.name ?? op.playlistName} lista en la biblioteca.`,
         );
         finishDownloadNotification({
           ok: true,
           title: `${playlist?.name ?? op.playlistName} lista`,
           body: 'La biblioteca ya está actualizada.',
+        });
+      } else if (status === 'partial') {
+        setMessage(
+          botBlocked
+            ? `${playlist?.name ?? op.playlistName} quedó parcial: ${counts.failed} canción(es) no se pudieron bajar porque YouTube bloqueó temporalmente las descargas del servidor de casa. No es un problema de la playlist; se reintenta más tarde desde Cuidado.`
+            : `${playlist?.name ?? op.playlistName} quedó parcial: ${counts.failed} canción(es) con problema. El detalle está en Cuidado.`,
+        );
+        finishDownloadNotification({
+          ok: false,
+          title: `${playlist?.name ?? op.playlistName} quedó parcial`,
+          body: botBlocked
+            ? 'YouTube bloqueó temporalmente las descargas del servidor de casa. Se reintenta más tarde desde Cuidado.'
+            : 'Algunas canciones quedaron con problema. El detalle está en Cuidado.',
         });
       } else if (status === 'cancelled') {
         setMessage('Operación cancelada. Lo ya guardado se conserva.');
@@ -532,7 +604,9 @@ export const OperationsProvider = ({
         setMessage(
           importFailed
             ? 'Se descargó, pero no se pudo guardar todo. Se reintenta desde Actividad o Cuidado.'
-            : 'La operación no se completó. El detalle quedó en Actividad.',
+            : botBlocked
+              ? 'YouTube bloqueó temporalmente las descargas del servidor de casa. No es un problema de la playlist; se espera y se reintenta más tarde desde Cuidado.'
+              : 'La operación no se completó. El detalle quedó en Actividad.',
         );
         finishDownloadNotification({
           ok: false,
@@ -647,6 +721,29 @@ export const OperationsProvider = ({
         setMessage('Este dispositivo aún no está emparejado. La invitación se pega en Ajustes, Descargas.');
         return;
       }
+      // Bot-check vigente: no se lanza ninguna descarga nueva
+      // (insistir alarga el bloqueo). Revisar y buscar letra no
+      // dependen de YouTube y siguen disponibles; en una
+      // reparación mixta solo viajan las acciones de letra.
+      let actions = input.actions;
+      const retryAt = botCheckRetryAt(
+        current.manifest,
+        historyRef.current,
+        Date.now(),
+      );
+      if (retryAt !== null && input.kind !== 'check') {
+        const waitText = `YouTube bloqueó temporalmente las descargas del servidor de casa. Se reintenta desde las ${new Date(retryAt).toLocaleTimeString('es-MX', { hour: 'numeric', minute: '2-digit' })}; insistir antes solo alarga el bloqueo.`;
+        if (input.kind === 'repair') {
+          actions = actions.filter((action) => action.type === 'lyrics');
+          if (actions.length === 0) {
+            setMessage(waitText);
+            return;
+          }
+        } else {
+          setMessage(waitText);
+          return;
+        }
+      }
       setMessage(null);
       // Capacidades frescas: decidir v2 vs clásico con hechos.
       const fresh =
@@ -705,7 +802,7 @@ export const OperationsProvider = ({
                 knownTracks: input.playlist
                   ? knownTracksPayload(input.playlist, presentFilesFor(input.playlist))
                   : [],
-                actions: input.actions,
+                actions,
               },
               current.settings.accessCode,
             )
@@ -731,11 +828,13 @@ export const OperationsProvider = ({
         setMessage(
           errorCode === 'unauthorized'
             ? 'El código de acceso no es correcto. Se revisa en Ajustes, Descargas.'
-            : errorCode === 'rate-limited'
-              ? 'Se alcanzó el límite de descargas por ahora. Se reintenta en un rato.'
-              : errorCode === 'invalid-url'
-                ? 'Ese link no es válido. Se pega un link de playlist, álbum o canción de Spotify.'
-                : 'Sin conexión con el servicio de descargas. Se revisa la conexión y se reintenta.',
+            : isBotCheck(errorCode)
+              ? 'YouTube bloqueó temporalmente las descargas del servidor de casa. No es un problema de la playlist; se espera y se reintenta más tarde.'
+              : errorCode === 'rate-limited'
+                ? 'Se alcanzó el límite de descargas por ahora. Se reintenta en un rato.'
+                : errorCode === 'invalid-url'
+                  ? 'Ese link no es válido. Se pega un link de playlist, álbum o canción de Spotify.'
+                  : 'Sin conexión con el servicio de descargas. Se revisa la conexión y se reintenta.',
         );
         refreshCapabilities().catch(() => undefined);
       }
@@ -1128,6 +1227,7 @@ export const OperationsProvider = ({
     Promise.all([loadActiveOperation(), loadHistory()])
       .then(([savedOp, savedHistory]) => {
         if (!alive) return;
+        historyRef.current = savedHistory;
         setHistory(savedHistory);
         if (!savedOp) return;
         if (savedOp.jobId && appRef.current.baseUrl) {
@@ -1186,6 +1286,7 @@ export const OperationsProvider = ({
       confirmLink,
       careFor,
       presentFilesFor,
+      botCheckRetryAt: botRetryAt,
     }),
     [
       serverMode,
@@ -1203,6 +1304,7 @@ export const OperationsProvider = ({
       confirmLink,
       careFor,
       presentFilesFor,
+      botRetryAt,
     ],
   );
 

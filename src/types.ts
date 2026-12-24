@@ -141,6 +141,9 @@ export type JobDetail = {
   summary: JobSummary | null;
   error: string | null;
   errorCode?: string | null;
+  // Motivo exacto de la operación (p. ej. YOUTUBE_BOT_CHECK),
+  // también por pista en JobTrack.reasonCode.
+  reasonCode?: string | null;
   collection?: JobCollection | null;
   clientOperationId?: string | null;
   apiVersion?: number;
@@ -149,6 +152,8 @@ export type JobDetail = {
     kind: string;
     // phase: queued|metadata|plan|execute|done
     phase: string;
+    reasonCode?: string | null;
+    errorCode?: string | null;
     plan?: OperationPlanCounts | null;
     result?: OperationResultCounts | null;
   } | null;
