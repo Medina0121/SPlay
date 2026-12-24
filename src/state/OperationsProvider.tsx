@@ -21,6 +21,7 @@ import React, {
 import { useApp } from './AppProvider';
 import {
   botCheckRetryAt,
+  effectiveBotCheckRetryAt,
   careIssues,
   failureRecord,
   isBotCheck,
@@ -166,6 +167,7 @@ export const OperationsProvider = ({
   const finishingRef = useRef<string | null>(null);
   const recoveredRef = useRef(false);
   const historyRef = useRef<HistoryEntry[]>([]);
+  const capabilitiesRef = useRef<Capabilities | null>(null);
   const appRef = useRef(app);
   useEffect(() => {
     appRef.current = app;
@@ -200,12 +202,14 @@ export const OperationsProvider = ({
       const { baseUrl, settings } = appRef.current;
       if (!baseUrl) {
         setServerMode('unpaired');
+        capabilitiesRef.current = null;
         setCapabilities(null);
         return { mode: 'unpaired', caps: null };
       }
       try {
         const caps = await getCapabilities(baseUrl, settings.accessCode);
         if (caps && caps.apiVersion >= 2) {
+          capabilitiesRef.current = caps;
           setCapabilities(caps);
           setServerMode('v2');
           return { mode: 'v2', caps };
@@ -213,6 +217,7 @@ export const OperationsProvider = ({
         // Sin capabilities (404): servidor viejo. Se confirma salud
         // con la ruta clásica, distinguiendo código rechazado.
         const check = await checkServerDetailed(baseUrl, settings.accessCode);
+        capabilitiesRef.current = null;
         setCapabilities(null);
         const mode: ServerMode = serverModeForProbe(check.status, check.online);
         setServerMode(mode);
@@ -220,6 +225,7 @@ export const OperationsProvider = ({
       } catch (err) {
         // Capabilities respondió 401/403: hay servidor, falta el
         // código o no es correcto. No es un problema de conexión.
+        capabilitiesRef.current = null;
         setCapabilities(null);
         const status =
           err && typeof err === 'object' && 'status' in err
@@ -258,13 +264,17 @@ export const OperationsProvider = ({
         playlist,
         presentFilesFor(playlist),
         now,
-        botCheckRetryAt(appRef.current.manifest, historyRef.current, now),
+        effectiveBotCheckRetryAt(
+          botCheckRetryAt(appRef.current.manifest, historyRef.current, now),
+          capabilitiesRef.current,
+          now,
+        ),
       ),
     [presentFilesFor],
   );
 
   const [nowTick, setNowTick] = useState(() => Date.now());
-  const botRetryAt = botCheckRetryAt(app.manifest, history, nowTick);
+  const botRetryAt = effectiveBotCheckRetryAt(botCheckRetryAt(app.manifest, history, nowTick), capabilities, nowTick);
   useEffect(() => {
     if (botRetryAt === null) return undefined;
     const timer = setInterval(() => setNowTick(Date.now()), 30_000);
@@ -726,9 +736,13 @@ export const OperationsProvider = ({
       // dependen de YouTube y siguen disponibles; en una
       // reparación mixta solo viajan las acciones de letra.
       let actions = input.actions;
-      const retryAt = botCheckRetryAt(
-        current.manifest,
-        historyRef.current,
+      // Capabilities frescas antes de respetar la espera local:
+      // si el servidor ya tiene PO token activo y su circuito
+      // está cerrado, se reintenta ya sin esperar la hora vieja.
+      const fresh = await refreshCapabilities();
+      const retryAt = effectiveBotCheckRetryAt(
+        botCheckRetryAt(current.manifest, historyRef.current, Date.now()),
+        fresh.caps,
         Date.now(),
       );
       if (retryAt !== null && input.kind !== 'check') {
@@ -745,11 +759,6 @@ export const OperationsProvider = ({
         }
       }
       setMessage(null);
-      // Capacidades frescas: decidir v2 vs clásico con hechos.
-      const fresh =
-        serverMode === 'v2' || serverMode === 'legacy'
-          ? { mode: serverMode, caps: capabilities }
-          : await refreshCapabilities();
       const useV2 =
         fresh.mode === 'v2' &&
         (fresh.caps === null || fresh.caps.operations.includes(input.kind));
@@ -839,15 +848,7 @@ export const OperationsProvider = ({
         refreshCapabilities().catch(() => undefined);
       }
     },
-    [
-      capabilities,
-      presentFilesFor,
-      pushHistory,
-      refreshCapabilities,
-      serverMode,
-      setActiveBoth,
-      watchJob,
-    ],
+    [presentFilesFor, pushHistory, refreshCapabilities, setActiveBoth, watchJob],
   );
 
   const startDownload = useCallback(

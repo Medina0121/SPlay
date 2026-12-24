@@ -13,6 +13,7 @@ import {
   failureRecord,
   botCheckBackoffMs,
   botCheckRetryAt,
+  effectiveBotCheckRetryAt,
   historyStatusOf,
   operationOutcomeStatus,
   operationReasonCodeOf,
@@ -316,6 +317,17 @@ test('bot-check: backoff persistido escala y frena otras playlists', () => {
   assert.equal(missing.reasonCode, YOUTUBE_BOT_CHECK);
   assert.equal(lyrics.blocked, false);
   assert.deepEqual(careRepairSummary(issues).enabled, [{ songId: 'l', type: 'lyrics' }]);
+});
+
+test('PO token activo levanta espera local; circuito servidor manda', () => {
+  const local = 30 * 60_000;
+  assert.equal(effectiveBotCheckRetryAt(local, null, 1000), local);
+  assert.equal(effectiveBotCheckRetryAt(local, { youtubePoTokenAvailable: true, youtubeBotCheckCircuitOpen: false, youtubeBotCheckRetryAfterSec: 0 }, 1000), 0);
+  assert.equal(effectiveBotCheckRetryAt(local, { youtubePoTokenAvailable: true, youtubeBotCheckCircuitOpen: true, youtubeBotCheckRetryAfterSec: 3600, youtubeBotCheckRetryAt: new Date(3601000).toISOString() }, 1000), 3601000);
+  const pl = playlist({ tracks: [track({ fileName: null, lastFailure: failureRecord(null, YOUTUBE_BOT_CHECK, 0) })] });
+  const issues = careIssues(pl, new Set(), 1000, 0);
+  assert.equal(issues[0].blocked, false);
+  assert.match(issues[0].detail, /PO token activo/);
 });
 
 test('historial: parcial no es éxito total, ni el ya guardado', () => {

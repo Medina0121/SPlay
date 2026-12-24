@@ -611,17 +611,24 @@ export const careIssues = (
         : null;
     const ownRetryAt = failure ? retryAtForFailure(failure) : null;
     const needsYouTube = action === 'download-missing' || action === 'replace-audio';
+    // globalRetryAt=0 es centinela: capabilities confirmó PO token
+    // activo y circuito del servidor cerrado, así que la espera
+    // local vieja ya no frena un reintento inmediato.
     const retryAt =
-      needsYouTube && globalRetryAt !== null && globalRetryAt > now
-        ? Math.max(ownRetryAt ?? 0, globalRetryAt)
-        : ownRetryAt;
+      needsYouTube && globalRetryAt === 0
+        ? null
+        : needsYouTube && globalRetryAt !== null && globalRetryAt > now
+          ? Math.max(ownRetryAt ?? 0, globalRetryAt)
+          : ownRetryAt;
     const blocked = retryAt !== null && retryAt > now;
     issues.push({
       kind,
       songId: track.songId,
       title: track.title,
-      detail: failure
+      detail: failure && !(needsYouTube && globalRetryAt === 0 && isBotCheck(failure.reasonCode))
         ? `${detail} ${failureDetail(failure.reasonCode)}`
+        : failure && needsYouTube && globalRetryAt === 0 && isBotCheck(failure.reasonCode)
+          ? `${detail} El servidor de casa ya tiene PO token activo; se puede reintentar ahora.`
         : blocked
           ? `${detail} ${failureDetail(YOUTUBE_BOT_CHECK)}`
           : detail,
@@ -1002,6 +1009,32 @@ export const botCheckRetryAt = (
     }
   }
   return retryAt;
+};
+
+// Espera efectiva: local, salvo que capabilities pruebe PO token
+// activo + circuito servidor cerrado (0 = reintentar ya). Si el
+// servidor sigue con circuito abierto, manda su retryAt.
+export const effectiveBotCheckRetryAt = (
+  localRetryAt: number | null,
+  caps: {
+    youtubePoTokenAvailable?: boolean;
+    youtubeBotCheckCircuitOpen?: boolean | null;
+    youtubeBotCheckRetryAfterSec?: number | null;
+    youtubeBotCheckRetryAt?: string | null;
+  } | null,
+  now: number,
+): number | null => {
+  if (!caps?.youtubePoTokenAvailable || caps.youtubeBotCheckCircuitOpen === null || caps.youtubeBotCheckCircuitOpen === undefined) {
+    return localRetryAt;
+  }
+  if (!caps.youtubeBotCheckCircuitOpen && (caps.youtubeBotCheckRetryAfterSec ?? 0) <= 0) {
+    return localRetryAt !== null && localRetryAt > now ? 0 : localRetryAt;
+  }
+  const serverRetryAt = caps.youtubeBotCheckRetryAt
+    ? Date.parse(caps.youtubeBotCheckRetryAt)
+    : now + Math.max(0, caps.youtubeBotCheckRetryAfterSec ?? 0) * 1000;
+  if (!Number.isFinite(serverRetryAt) || serverRetryAt <= now) return localRetryAt;
+  return Math.max(localRetryAt ?? 0, serverRetryAt);
 };
 
 export const phaseLabel = (phase: OperationPhase): string => {

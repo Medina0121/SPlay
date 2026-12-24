@@ -100,6 +100,12 @@ export const PlaylistDetail = ({
   // al llegar la hora, sin salir y volver a entrar.
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
+    // Al abrir, capabilities frescas: PO token recién activo
+    // levanta la espera local sin esperar la hora guardada.
+    ops.refreshCapabilities().catch(() => undefined);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  useEffect(() => {
     if (!ops.botCheckRetryAt || ops.botCheckRetryAt <= Date.now()) {
       return undefined;
     }

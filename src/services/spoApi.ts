@@ -166,6 +166,12 @@ export type Capabilities = {
   cancel: boolean;
   plainLyrics: boolean;
   serverName: string | null;
+  youtubePoTokenAvailable: boolean;
+  youtubePoTokenProviderVersion: string | null;
+  youtubePoTokenPluginVersion: string | null;
+  youtubeBotCheckCircuitOpen: boolean | null;
+  youtubeBotCheckRetryAfterSec: number | null;
+  youtubeBotCheckRetryAt: string | null;
 };
 
 export const getCapabilities = async (
@@ -190,6 +196,18 @@ export const getCapabilities = async (
       body.features && typeof body.features === 'object'
         ? (body.features as Record<string, unknown>)
         : {};
+    const youtube =
+      body.youtube && typeof body.youtube === 'object'
+        ? (body.youtube as Record<string, unknown>)
+        : {};
+    const poToken =
+      youtube.poToken && typeof youtube.poToken === 'object'
+        ? (youtube.poToken as Record<string, unknown>)
+        : {};
+    const botCheck =
+      youtube.botCheck && typeof youtube.botCheck === 'object'
+        ? (youtube.botCheck as Record<string, unknown>)
+        : null;
     return {
       apiVersion: typeof body.apiVersion === 'number' ? body.apiVersion : 1,
       operations: ops.length > 0 ? ops : ['download'],
@@ -199,6 +217,21 @@ export const getCapabilities = async (
         features.plainLyricsFile === true ||
         body.plainLyrics === true,
       serverName: typeof body.name === 'string' ? body.name : null,
+      youtubePoTokenAvailable: poToken.available === true,
+      youtubePoTokenProviderVersion:
+        typeof poToken.providerVersion === 'string' ? poToken.providerVersion : null,
+      youtubePoTokenPluginVersion:
+        typeof poToken.pluginVersion === 'string' ? poToken.pluginVersion : null,
+      youtubeBotCheckCircuitOpen:
+        botCheck && typeof botCheck.circuitOpen === 'boolean'
+          ? botCheck.circuitOpen
+          : null,
+      youtubeBotCheckRetryAfterSec:
+        botCheck && typeof botCheck.retryAfterSec === 'number'
+          ? botCheck.retryAfterSec
+          : null,
+      youtubeBotCheckRetryAt:
+        botCheck && typeof botCheck.retryAt === 'string' ? botCheck.retryAt : null,
     };
   } catch (err) {
     // 404 = servidor viejo sin v2. Otro error (401/red) se propaga
