@@ -152,6 +152,8 @@ export type JobDetail = {
   // Contrato nuevo: próximo intento programado (ISO o epoch) y
   // salida asignada (interno, no se muestra crudo).
   nextAttemptAt?: string | number | null;
+  nextRetryAt?: string | number | null;
+  retryAt?: string | number | null;
   egressId?: string | null;
   collection?: JobCollection | null;
   clientOperationId?: string | null;
@@ -164,6 +166,8 @@ export type JobDetail = {
     // status nuevo, si el servidor lo manda dentro de operation.
     status?: string | null;
     nextAttemptAt?: string | number | null;
+    nextRetryAt?: string | number | null;
+    retryAt?: string | number | null;
     egressId?: string | null;
     reasonCode?: string | null;
     errorCode?: string | null;

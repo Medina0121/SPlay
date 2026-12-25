@@ -32,8 +32,12 @@ import {
   findPlaylistBySource,
   knownTracksPayload,
   localSongId,
+  jobIsTerminal,
+  nextAttemptForEgress,
+  normalizeText,
   operationWaitOf,
   operationWaitText,
+  reconcileOperationWait,
   parseAttemptAt,
   serverLyricsStateToLocal,
   matchLocalToRemote,
@@ -138,7 +142,9 @@ export const useOperations = (): OperationsState => {
   return ctx;
 };
 
-const TERMINAL = new Set(['done', 'failed', 'error', 'cancelled', 'canceled']);
+// Terminal lo decide jobIsTerminal (manifestCore): una espera
+// waiting_window/egress_limited persistente jamás es terminal,
+// aunque otro campo diga failed/partial.
 
 // Fases del servidor: queued|metadata|plan|execute|done y, en el
 // contrato nuevo, status queued|waiting_window|egress_limited|
@@ -173,6 +179,8 @@ export const OperationsProvider = ({
   const cleanupRef = useRef<(() => void) | null>(null);
   const finishingRef = useRef<string | null>(null);
   const recoveredRef = useRef(false);
+  const watchingJobRef = useRef<string | null>(null);
+  const capsRefreshAtRef = useRef(0);
   const historyRef = useRef<HistoryEntry[]>([]);
   const capabilitiesRef = useRef<Capabilities | null>(null);
   const appRef = useRef(app);
@@ -266,8 +274,29 @@ export const OperationsProvider = ({
   );
 
   const careFor = useCallback(
-    (playlist: ManifestPlaylist, now: number = Date.now()): CareIssue[] =>
-      careIssues(
+    (playlist: ManifestPlaylist, now: number = Date.now()): CareIssue[] => {
+      // Operación activa esperando ventana en ESTA playlist: sus
+      // tarjetas de Cuidado llevan la misma espera y hora que el
+      // detalle y Actividad (nextAttemptAt reconciliado, con
+      // respaldo de la salida en capabilities si el job no lo
+      // trajo). Sin esto decían «se puede reparar ahora» sin hora.
+      const activeOp = activeRef.current;
+      const activeWait =
+        activeOp && isWaitingPhase(activeOp.phase) &&
+        (activeOp.playlistLocalId === playlist.localId ||
+          (activeOp.playlistLocalId === null &&
+            activeOp.playlistName === playlist.name))
+          ? {
+              nextAttemptAt:
+                activeOp.nextAttemptAt ??
+                nextAttemptForEgress(
+                  capabilitiesRef.current?.youtubeEgresses,
+                  activeOp.egressId,
+                ),
+              egressLimited: activeOp.phase === 'egress-limited',
+            }
+          : null;
+      return careIssues(
         playlist,
         presentFilesFor(playlist),
         now,
@@ -276,7 +305,9 @@ export const OperationsProvider = ({
           capabilitiesRef.current,
           now,
         ),
-      ),
+        activeWait,
+      );
+    },
     [presentFilesFor],
   );
 
@@ -352,15 +383,33 @@ export const OperationsProvider = ({
       const tracksBySong = new Map(playlist.tracks.map((t) => [t.songId, t]));
 
       for (const jobTrack of job.tracks) {
-        const songId =
+        const jobSongId =
           jobTrack.songId ?? localSongId(jobTrack.title, jobTrack.artists);
-        remoteSongIds.add(songId);
         // Si antes era local:<hash> y ahora llega el id real, la
         // entrada vieja se funde en la nueva (identidad estable).
+        // Y al revés: si el job reanudado no trae songId pero el
+        // manifiesto ya conoce la canción con id real, se funde en
+        // esa entrada en vez de crear una local: duplicada que
+        // inflaba Cuidado. Solo con coincidencia única de
+        // título+artista: dos copias reales no se fusionan.
         const legacyId = localSongId(jobTrack.title, jobTrack.artists);
-        const prev =
-          tracksBySong.get(songId) ??
-          (legacyId !== songId ? tracksBySong.get(legacyId) : undefined);
+        let prev =
+          tracksBySong.get(jobSongId) ??
+          (legacyId !== jobSongId ? tracksBySong.get(legacyId) : undefined);
+        if (!prev) {
+          const identity = `${normalizeText(jobTrack.artists.join(' '))}::${normalizeText(jobTrack.title)}`;
+          const matches = [...tracksBySong.values()].filter(
+            (t) =>
+              `${normalizeText(t.artists.join(' '))}::${normalizeText(t.title)}` ===
+              identity,
+          );
+          if (matches.length === 1) prev = matches[0];
+        }
+        const songId =
+          prev && jobSongId.startsWith('local:') && !prev.songId.startsWith('local:')
+            ? prev.songId
+            : jobSongId;
+        remoteSongIds.add(songId);
         if (prev && prev.songId !== songId) tracksBySong.delete(prev.songId);
         const result =
           importedBySong.get(songId) ??
@@ -492,6 +541,25 @@ export const OperationsProvider = ({
 
   const finishOperation = useCallback(
     async (op: ActiveOperation, job: JobDetail): Promise<void> => {
+      // Defensa en profundidad: una espera viva jamás se cierra
+      // como parcial terminal, la llame quien la llame. Se
+      // reconcilia la hora y la escucha sigue en watchJob.
+      const wait = operationWaitOf(job);
+      if (wait.waiting || !wait.terminal) {
+        const reconciled = reconcileOperationWait(
+          activeRef.current ?? op,
+          wait,
+        );
+        const nextAttemptAt =
+          reconciled.nextAttemptAt ??
+          nextAttemptForEgress(
+            capabilitiesRef.current?.youtubeEgresses,
+            wait.egressId,
+          );
+        patchActive({ jobId: job.id, ...reconciled, nextAttemptAt });
+        setMessage(operationWaitText(wait.phase, nextAttemptAt));
+        return;
+      }
       if (finishingRef.current === op.clientOperationId) return;
       finishingRef.current = op.clientOperationId;
       cleanupRef.current?.();
@@ -588,6 +656,11 @@ export const OperationsProvider = ({
           op.kind === 'check' && counts.failed === 0 ? counts.total : completed,
         failed: counts.failed,
         errorCode,
+        jobId: job.id,
+        nextAttemptAt: null,
+        egressId: op.egressId,
+        playlistLocalId: op.playlistLocalId,
+        url: op.url,
       });
       setActiveBoth(null);
       finishingRef.current = null;
@@ -646,6 +719,7 @@ export const OperationsProvider = ({
   const watchJob = useCallback(
     (op: ActiveOperation, jobId: string): void => {
       cleanupRef.current?.();
+      watchingJobRef.current = jobId;
       const current = appRef.current;
       let stopped = false;
       let fastPoll: ReturnType<typeof setInterval> | null = null;
@@ -662,28 +736,47 @@ export const OperationsProvider = ({
           // escuchando. No es terminal, no entra a historial y no
           // marca fallos en Cuidado.
           const wait = operationWaitOf(job);
+          // Hora reconciliada: la del job, la ya persistida si el
+          // job la omite, o la de su salida en capabilities. Una
+          // espera sin hora parecía parcial terminal.
+          let reconciled = reconcileOperationWait(activeRef.current ?? op, wait);
+          if (wait.waiting && reconciled.nextAttemptAt === null) {
+            const fromCaps = nextAttemptForEgress(
+              capabilitiesRef.current?.youtubeEgresses,
+              reconciled.egressId,
+            );
+            if (fromCaps !== null) {
+              reconciled = { ...reconciled, nextAttemptAt: fromCaps };
+            } else if (Date.now() - capsRefreshAtRef.current > 30_000) {
+              capsRefreshAtRef.current = Date.now();
+              const fresh = await refreshCapabilities().catch(() => null);
+              const retryAt = nextAttemptForEgress(
+                fresh?.caps?.youtubeEgresses,
+                reconciled.egressId,
+              );
+              if (retryAt !== null) {
+                reconciled = { ...reconciled, nextAttemptAt: retryAt };
+              }
+            }
+          }
+          if (stopped) return;
           patchActive({
             jobId,
-            phase: wait.phase,
+            ...reconciled,
             playlistName: job.collection?.name ?? op.playlistName,
             total: counts.total,
             completed: counts.completed,
             failed: counts.failed,
             currentTitle: isWaitingPhase(wait.phase) ? null : currentTitle,
-            nextAttemptAt: wait.nextAttemptAt,
-            egressId: wait.egressId,
-            errorCode: isWaitingPhase(wait.phase)
-              ? wait.errorCode
-              : (activeRef.current?.errorCode ?? null),
           });
           showDownloadProgress({
             collectionName: job.collection?.name ?? op.playlistName,
             done: counts.completed,
             total: counts.total,
             currentTitle,
-            statusText: operationWaitText(wait.phase, wait.nextAttemptAt),
+            statusText: operationWaitText(wait.phase, reconciled.nextAttemptAt),
           });
-          if (TERMINAL.has(job.status)) {
+          if (wait.terminal) {
             stopped = true;
             const latest = activeRef.current ?? op;
             await finishOperation({ ...latest, jobId }, job);
@@ -711,11 +804,9 @@ export const OperationsProvider = ({
               egressId: event.egressId,
               errorCode: event.errorCode,
             });
+            // Un evento sin hora no borra la hora persistida.
             patchActive({
-              phase: wait.phase,
-              nextAttemptAt: wait.nextAttemptAt,
-              egressId: wait.egressId,
-              errorCode: wait.errorCode,
+              ...reconcileOperationWait(activeRef.current, wait),
               currentTitle: isWaitingPhase(wait.phase)
                 ? null
                 : (activeRef.current?.currentTitle ?? null),
@@ -737,11 +828,9 @@ export const OperationsProvider = ({
               },
             });
             patchActive({
-              phase: wait.phase,
-              nextAttemptAt: wait.nextAttemptAt,
-              egressId: wait.egressId,
-              errorCode: wait.errorCode,
+              ...reconcileOperationWait(activeRef.current, wait),
             });
+            if (wait.waiting) pollOnce().catch(() => undefined);
           } else if (
             event.type === 'track' ||
             event.type === 'tracks' ||
@@ -756,10 +845,17 @@ export const OperationsProvider = ({
             // el fin: se guarda el motivo y el polling decide si
             // el job sigue vivo (waiting) o terminó.
             patchActive({
+              ...(isEgressLimited(event.errorCode)
+                ? { phase: 'egress-limited' as const }
+                : {}),
               errorCode: event.errorCode ?? 'unknown',
               nextAttemptAt:
                 parseAttemptAt(event.nextAttemptAt) ??
-                (activeRef.current?.nextAttemptAt ?? null),
+                activeRef.current?.nextAttemptAt ??
+                nextAttemptForEgress(
+                  capabilitiesRef.current?.youtubeEgresses,
+                  event.egressId ?? activeRef.current?.egressId,
+                ),
               egressId:
                 event.egressId ?? (activeRef.current?.egressId ?? null),
             });
@@ -775,12 +871,13 @@ export const OperationsProvider = ({
       pollOnce().catch(() => undefined);
       cleanupRef.current = () => {
         stopped = true;
+        if (watchingJobRef.current === jobId) watchingJobRef.current = null;
         unsubscribe();
         if (fastPoll) clearInterval(fastPoll);
         clearInterval(slowPoll);
       };
     },
-    [finishOperation, patchActive],
+    [finishOperation, patchActive, refreshCapabilities],
   );
 
   const runOperationInner = useCallback(
@@ -820,7 +917,7 @@ export const OperationsProvider = ({
               existing.jobId,
               current.settings.accessCode,
             );
-            if (TERMINAL.has(job.status)) {
+            if (jobIsTerminal(job)) {
               cleanupRef.current?.();
               cleanupRef.current = null;
               await finishOperation(existing, job);
@@ -828,16 +925,23 @@ export const OperationsProvider = ({
               // Sigue viva (quizá esperando ventana): se reconcilia
               // la espera guardada y NO se lanza otra encima.
               const wait = operationWaitOf(job);
-              patchActive({
-                phase: wait.phase,
-                nextAttemptAt: wait.nextAttemptAt,
-                egressId: wait.egressId,
-                errorCode: wait.errorCode,
-              });
-              const waitText = operationWaitText(
-                wait.phase,
-                wait.nextAttemptAt,
-              );
+              const reconciled = reconcileOperationWait(existing, wait);
+              const nextAttemptAt =
+                reconciled.nextAttemptAt ??
+                nextAttemptForEgress(
+                  capabilitiesRef.current?.youtubeEgresses,
+                  reconciled.egressId,
+                );
+              patchActive({ ...reconciled, nextAttemptAt });
+              // La escucha sigue viva tras reconciliar: si el
+              // watcher murió (app reabierta), se reanuda aquí.
+              if (watchingJobRef.current !== existing.jobId) {
+                watchJob(
+                  { ...existing, ...reconciled, nextAttemptAt },
+                  existing.jobId,
+                );
+              }
+              const waitText = operationWaitText(wait.phase, nextAttemptAt);
               setMessage(
                 waitText
                   ? `Ya hay una operación en curso: ${existing.playlistName}. ${waitText}`
@@ -967,16 +1071,23 @@ export const OperationsProvider = ({
               }
             : null,
         });
+        const reconciled = reconcileOperationWait(op, wait);
         const withJob: ActiveOperation = {
           ...op,
           jobId: created.id,
-          phase: wait.phase,
-          nextAttemptAt: wait.nextAttemptAt,
-          egressId: wait.egressId,
-          errorCode: wait.errorCode,
+          ...reconciled,
+          nextAttemptAt:
+            reconciled.nextAttemptAt ??
+            nextAttemptForEgress(
+              capabilitiesRef.current?.youtubeEgresses,
+              reconciled.egressId,
+            ),
         };
         setActiveBoth(withJob);
-        const waitText = operationWaitText(wait.phase, wait.nextAttemptAt);
+        const waitText = operationWaitText(
+          wait.phase,
+          withJob.nextAttemptAt,
+        );
         if (waitText && wait.phase !== 'queued') setMessage(waitText);
         watchJob(withJob, created.id);
       } catch (err) {
@@ -1218,14 +1329,14 @@ export const OperationsProvider = ({
         let job: JobDetail | null = null;
         for (let attempt = 0; attempt < 60; attempt += 1) {
           job = await getJob(current.baseUrl, created.id, current.settings.accessCode);
-          if (TERMINAL.has(job.status)) break;
+          if (jobIsTerminal(job)) break;
           await new Promise((resolve) => setTimeout(resolve, 2000));
         }
-        if (!job || job.status === 'failed' || job.status === 'error') {
+        if (!job || (jobIsTerminal(job) && job.status !== 'done')) {
           setMessage('No se pudo leer la playlist de origen. Se revisa el link y se reintenta.');
           return null;
         }
-        if (!TERMINAL.has(job.status)) {
+        if (!jobIsTerminal(job)) {
           // Sigue en cola/esperando ventana: no se finge una
           // comparación con la lista a medias.
           const wait = operationWaitOf(job);
@@ -1419,40 +1530,144 @@ export const OperationsProvider = ({
     recoveredRef.current = true;
     let alive = true;
     Promise.all([loadActiveOperation(), loadHistory()])
-      .then(([savedOp, savedHistory]) => {
+      .then(async ([savedOp, savedHistory]) => {
         if (!alive) return;
-        historyRef.current = savedHistory;
-        setHistory(savedHistory);
-        if (!savedOp) return;
-        if (savedOp.jobId && appRef.current.baseUrl) {
-          // El job sigue en el servidor: se reanuda la escucha.
-          setActiveBoth(savedOp);
-          watchJob(savedOp, savedOp.jobId);
-          const waitText = operationWaitText(
-            savedOp.phase,
-            savedOp.nextAttemptAt,
+        // Si la operación sigue activa, una entrada de historial
+        // con su mismo id es un cierre erróneo anterior: la activa
+        // manda y la entrada se retira para no mostrar parcial y
+        // espera a la vez.
+        const cleanHistory = savedOp
+          ? savedHistory.filter(
+              (h) => h.clientOperationId !== savedOp.clientOperationId,
+            )
+          : savedHistory;
+        historyRef.current = cleanHistory;
+        setHistory(cleanHistory);
+        if (cleanHistory.length !== savedHistory.length) {
+          saveHistory(cleanHistory).catch(() => undefined);
+        }
+        if (savedOp) {
+          if (savedOp.jobId) {
+            // El job sigue en el servidor (quizá esperando
+            // ventana): se reanuda la escucha. Sin dirección
+            // todavía NO se cierra como fallida: queda persistida
+            // y el efecto de abajo la retoma al emparejar.
+            setActiveBoth(savedOp);
+            if (appRef.current.baseUrl) {
+              watchJob(savedOp, savedOp.jobId);
+            }
+            const waitText = operationWaitText(
+              savedOp.phase,
+              savedOp.nextAttemptAt,
+            );
+            setMessage(
+              waitText
+                ? `Se recuperó la operación que estaba en curso. ${waitText}`
+                : 'Se recuperó la operación que estaba en curso.',
+            );
+          } else {
+            pushHistory({
+              clientOperationId: savedOp.clientOperationId,
+              kind: savedOp.kind,
+              playlistName: savedOp.playlistName,
+              finishedAt: Date.now(),
+              status: 'failed',
+              total: savedOp.total,
+              completed: savedOp.completed,
+              failed: savedOp.failed,
+              errorCode: 'offline',
+              jobId: null,
+              nextAttemptAt: savedOp.nextAttemptAt,
+              egressId: savedOp.egressId,
+              playlistLocalId: savedOp.playlistLocalId,
+              url: savedOp.url,
+            });
+            saveActiveOperation(null).catch(() => undefined);
+            setMessage(
+              'Una operación quedó interrumpida antes de empezar en el servidor. Se puede reintentar desde la playlist.',
+            );
+          }
+          return;
+        }
+        // Sin operación activa pero con un parcial por salida
+        // limitada que guardó su jobId: si el job sigue waiting en
+        // el servidor (o ya terminó), se reconcilia en vez de
+        // dejar el parcial terminal para siempre. La entrada se
+        // reemplaza por el resultado real, sin duplicar historial
+        // ni Cuidado.
+        const candidate = cleanHistory.find(
+          (h) =>
+            h.jobId &&
+            (h.status === 'partial' || h.status === 'failed') &&
+            isEgressLimited(h.errorCode),
+        );
+        const baseUrl = appRef.current.baseUrl;
+        if (!candidate?.jobId || !baseUrl) return;
+        try {
+          const job = await getJob(
+            baseUrl,
+            candidate.jobId,
+            appRef.current.settings.accessCode,
           );
-          setMessage(
-            waitText
-              ? `Se recuperó la operación que estaba en curso. ${waitText}`
-              : 'Se recuperó la operación que estaba en curso.',
-          );
-        } else {
-          pushHistory({
-            clientOperationId: savedOp.clientOperationId,
-            kind: savedOp.kind,
-            playlistName: savedOp.playlistName,
-            finishedAt: Date.now(),
-            status: 'failed',
-            total: savedOp.total,
-            completed: savedOp.completed,
-            failed: savedOp.failed,
-            errorCode: 'offline',
-          });
-          saveActiveOperation(null).catch(() => undefined);
-          setMessage(
-            'Una operación quedó interrumpida antes de empezar en el servidor. Se puede reintentar desde la playlist.',
-          );
+          if (!alive) return;
+          const wait = operationWaitOf(job);
+          const counts = trackCounts(job);
+          const playlist =
+            (candidate.playlistLocalId
+              ? findPlaylist(appRef.current.manifest, candidate.playlistLocalId)
+              : null) ??
+            findPlaylistByFolder(
+              appRef.current.manifest,
+              sanitizeFolderName(candidate.playlistName),
+            );
+          const revived: ActiveOperation = {
+            clientOperationId: candidate.clientOperationId,
+            jobId: candidate.jobId,
+            kind: candidate.kind,
+            phase: wait.phase,
+            playlistLocalId: playlist?.localId ?? candidate.playlistLocalId ?? null,
+            playlistName: candidate.playlistName,
+            url: candidate.url ?? job.url ?? playlist?.source.url ?? null,
+            startedAt: candidate.finishedAt,
+            updatedAt: Date.now(),
+            total: counts.total || candidate.total,
+            completed: counts.completed,
+            failed: counts.failed,
+            currentTitle: null,
+            errorCode: wait.errorCode,
+            nextAttemptAt:
+              wait.nextAttemptAt ?? candidate.nextAttemptAt ?? null,
+            egressId: wait.egressId ?? candidate.egressId ?? null,
+            legacy: false,
+          };
+          if (wait.waiting || !wait.terminal) {
+            const withoutCandidate = cleanHistory.filter(
+              (h) => h.clientOperationId !== candidate.clientOperationId,
+            );
+            historyRef.current = withoutCandidate;
+            setHistory(withoutCandidate);
+            saveHistory(withoutCandidate).catch(() => undefined);
+            setActiveBoth(revived);
+            watchJob(revived, candidate.jobId);
+            const waitText = operationWaitText(
+              wait.phase,
+              revived.nextAttemptAt,
+            );
+            setMessage(
+              waitText
+                ? `La operación de ${candidate.playlistName} sigue en curso en el servidor. ${waitText}`
+                : `La operación de ${candidate.playlistName} sigue en curso en el servidor.`,
+            );
+          } else if (job.status === 'done') {
+            // Terminó mientras la app estaba cerrada: importar y
+            // actualizar ahora; pushHistory reemplaza el parcial
+            // por el mismo clientOperationId.
+            setActiveBoth(revived);
+            await finishOperation(revived, job);
+          }
+        } catch {
+          // Sin servidor no se inventa nada: el parcial guardado
+          // se queda como estaba hasta poder reconciliar.
         }
       })
       .catch(() => undefined);
@@ -1461,6 +1676,16 @@ export const OperationsProvider = ({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [app.hydrated]);
+
+  // Operación persistida con job pero sin escucha (se recuperó sin
+  // dirección, o el watcher murió): al aparecer la dirección se
+  // reanuda sola, sin cerrar ni duplicar.
+  useEffect(() => {
+    if (!app.hydrated || !app.baseUrl || !active?.jobId) return;
+    if (watchingJobRef.current === active.jobId) return;
+    watchJob(active, active.jobId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [app.hydrated, app.baseUrl, active?.jobId]);
 
   useEffect(
     () => () => {

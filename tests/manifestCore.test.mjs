@@ -26,6 +26,9 @@ import {
   egressStateText,
   operationWaitOf,
   operationWaitText,
+  jobIsTerminal,
+  reconcileOperationWait,
+  nextAttemptForEgress,
   operationPhaseFromServer,
   phaseLabel,
   parseAttemptAt,
@@ -669,4 +672,136 @@ test('operación en espera persiste y se reconcilia al reabrir', () => {
   assert.equal(old.egressId, null);
   // Sin ETA inventado mientras espera, aunque haya ritmo previo.
   assert.equal(estimateEtaSec({ ...saved, completed: 5 }, next), null);
+});
+
+test('regresión 16:40: waiting con hora no es parcial terminal', () => {
+  // Captura Arturo 2026-12-25 16:40: Prueba de chillonas 5 de 7,
+  // mensaje de salida limitada sin hora, Cuidado (2), aspecto
+  // terminal. Contrato corregido: job waiting persistente que
+  // reanuda solo a nextAttemptAt.
+  const now = Date.parse('2026-12-25T16:40:00-06:00');
+  const next = Date.parse('2026-12-25T17:10:00-06:00');
+  const job = {
+    status: 'waiting_window',
+    errorCode: YOUTUBE_EGRESS_LIMITED,
+    nextAttemptAt: new Date(next).toISOString(),
+    egressId: 'warp',
+    operation: { kind: 'repair', phase: 'execute', status: 'egress_limited' },
+    tracks: [
+      { status: 'ok' }, { status: 'ok' }, { status: 'ok' },
+      { status: 'ok' }, { status: 'ok' },
+      { status: 'failed', reasonCode: YOUTUBE_EGRESS_LIMITED },
+      { status: 'failed', reasonCode: YOUTUBE_EGRESS_LIMITED },
+    ],
+  };
+  const wait = operationWaitOf(job);
+  assert.equal(wait.waiting, true);
+  assert.equal(wait.terminal, false);
+  assert.equal(jobIsTerminal(job), false);
+  assert.equal(wait.phase, 'egress-limited');
+  assert.equal(wait.nextAttemptAt, next);
+  assert.equal(wait.egressId, 'warp');
+  const text = operationWaitText(wait.phase, wait.nextAttemptAt, now);
+  assert.match(text, /YouTube está limitando esta salida/);
+  assert.match(text, /próximo intento es a las 17:10/);
+  assert.doesNotMatch(text, /parcial/);
+
+  // La espera manda sobre failed/partial que la acompañen, venga
+  // en raíz u operation; sin hora en el evento no se borra la
+  // persistida.
+  for (const variant of [
+    { status: 'partial', errorCode: YOUTUBE_EGRESS_LIMITED, nextAttemptAt: next, egressId: 'warp' },
+    { status: 'failed', operation: { kind: 'repair', phase: 'execute', status: 'waiting_window', nextAttemptAt: next } },
+    { status: 'egress_limited', operation: { kind: 'repair', phase: 'failed', status: 'failed' }, nextAttemptAt: next },
+  ]) {
+    const w = operationWaitOf(variant);
+    assert.equal(w.waiting, true, JSON.stringify(variant));
+    assert.equal(w.terminal, false, JSON.stringify(variant));
+    assert.equal(w.nextAttemptAt, next);
+  }
+  const persisted = {
+    phase: 'egress-limited', nextAttemptAt: next,
+    egressId: 'warp', errorCode: YOUTUBE_EGRESS_LIMITED,
+  };
+  const sseSinHora = operationWaitOf({ status: 'egress_limited' });
+  assert.deepEqual(reconcileOperationWait(persisted, sseSinHora), persisted);
+  // Al reanudar y descargar, la hora vieja se limpia.
+  const downloading = operationWaitOf({ status: 'downloading' });
+  assert.equal(reconcileOperationWait(persisted, downloading).nextAttemptAt, null);
+  assert.equal(downloading.terminal, false);
+
+  // Hora vencida pero job aún waiting: se sigue mostrando.
+  const overdue = operationWaitText('egress-limited', next, next + 5 * 60_000);
+  assert.match(overdue, /era a las 17:10/);
+  // Epoch como texto y respaldo por salida en capabilities.
+  assert.equal(parseAttemptAt(String(next)), next);
+  assert.equal(parseAttemptAt(String(next / 1000)), next);
+  const egresses = sanitizeEgresses([
+    { id: 'direct', kind: 'direct', state: 'ready', nextAttemptAt: null },
+    { id: 'warp', kind: 'warp', state: 'limited', nextAttemptAt: next },
+  ]);
+  assert.equal(nextAttemptForEgress(egresses, 'warp'), next);
+  assert.equal(nextAttemptForEgress(egresses, null), next);
+  assert.equal(nextAttemptForEgress(null, 'warp'), null);
+
+  // Servidor viejo: failed + bot-check sin próximo intento sigue
+  // terminal parcial; done manda sobre espera anidada vieja y
+  // cancelada manda sobre todo.
+  const legacy = operationWaitOf({
+    status: 'failed', errorCode: YOUTUBE_BOT_CHECK,
+    operation: { kind: 'repair', phase: 'execute' },
+  });
+  assert.equal(legacy.waiting, false);
+  assert.equal(legacy.terminal, true);
+  assert.equal(operationWaitOf({
+    status: 'done',
+    operation: { kind: 'repair', phase: 'execute', status: 'waiting_window', nextAttemptAt: next },
+  }).terminal, true);
+  assert.equal(operationWaitOf({
+    status: 'waiting_window', nextAttemptAt: next,
+    operation: { kind: 'repair', phase: 'execute', status: 'cancelled' },
+  }).phase, 'cancelled');
+
+  // Cuidado de esa playlist: exactamente 2 tarjetas, en curso,
+  // misma hora 17:10, sin acción habilitada ni duplicados.
+  const pl = playlist({
+    name: 'Prueba de chillonas',
+    tracks: [1, 2].map((n) => track({
+      songId: `song-${n}`,
+      title: `Canción ${n}`,
+      fileName: null,
+      lyricsState: 'unknown',
+      lastFailure: failureRecord(null, YOUTUBE_EGRESS_LIMITED, now),
+    })),
+  });
+  const issues = careIssues(pl, new Set(), now, 0, {
+    nextAttemptAt: next, egressLimited: true,
+  });
+  assert.equal(issues.length, 2);
+  for (const issue of issues) {
+    assert.equal(issue.waiting, true);
+    assert.equal(issue.blocked, true);
+    assert.equal(issue.retryAt, next);
+    assert.match(issue.detail, /limitando esta salida/);
+    assert.match(issue.detail, /reintenta sola a las 17:10/);
+    assert.doesNotMatch(issue.detail, /se puede reparar ahora/);
+  }
+  const summary = careRepairSummary(issues);
+  assert.equal(summary.blockedCount, 2);
+  assert.equal(summary.enabled.length, 0);
+  assert.equal(summary.retryAt, next);
+
+  // Historial guarda jobId/hora/salida para reconciliar un
+  // parcial mal cerrado contra el job waiting al reabrir.
+  const history = sanitizeHistory([{
+    clientOperationId: 'op-1640', kind: 'repair',
+    playlistName: 'Prueba de chillonas', finishedAt: now,
+    status: 'partial', total: 7, completed: 5, failed: 2,
+    errorCode: YOUTUBE_EGRESS_LIMITED, jobId: 'job-1640',
+    nextAttemptAt: next, egressId: 'warp',
+    playlistLocalId: 'pl-1', url: 'https://example.invalid/p',
+  }]);
+  assert.equal(history[0].jobId, 'job-1640');
+  assert.equal(history[0].nextAttemptAt, next);
+  assert.equal(history[0].egressId, 'warp');
 });

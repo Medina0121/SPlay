@@ -17,7 +17,9 @@ import {
   historyStatusOf,
   humanError,
   isEgressLimited,
+  isWaitingPhase,
   isYouTubeLimited,
+  nextAttemptForEgress,
   operationKindLabel,
   operationWaitText,
   phaseLabel,
@@ -64,7 +66,11 @@ const HistoryRow = memo(({ item }: { item: HistoryEntry }): React.JSX.Element =>
             : status === 'partial'
               ? `Parcial: ${item.completed} de ${item.total} listas · ${item.failed} con problema${
                   isEgressLimited(item.errorCode)
-                    ? ' · YouTube está limitando esta salida; desde Cuidado se pide de nuevo y espera su ventana'
+                    ? ` · YouTube está limitando esta salida; desde Cuidado se pide de nuevo y espera su ventana${
+                        item.nextAttemptAt
+                          ? ` · próximo intento a las ${formatLocalTime(item.nextAttemptAt)}`
+                          : ''
+                      }`
                     : isYouTubeLimited(item.errorCode)
                       ? ' · YouTube bloqueó temporalmente las descargas del servidor de casa; se reintenta más tarde desde Cuidado'
                       : ''
@@ -130,9 +136,27 @@ export const ActivityScreen = (): React.JSX.Element => {
               ? 'Sin conexión con el servicio de descargas. Se revisa la conexión y se reintenta.'
             : 'Buscando el servicio de descargas…';
 
+  const activeWaiting = active !== null && isWaitingPhase(active.phase);
+  const activeNextAttemptAt =
+    active?.nextAttemptAt ??
+    nextAttemptForEgress(ops.capabilities?.youtubeEgresses, active?.egressId);
+  // Esperando ventana, las que faltan no son «con problema» ni el
+  // progreso es 7 de 7: es parcial en curso, no terminal.
+  const activePending = active
+    ? Math.max(0, active.total - active.completed)
+    : 0;
   const percent =
     active && active.total > 0
-      ? Math.min(100, Math.round(((active.completed + active.failed) / active.total) * 100))
+      ? Math.min(
+          100,
+          Math.round(
+            ((activeWaiting
+              ? active.completed
+              : active.completed + active.failed) /
+              active.total) *
+              100,
+          ),
+        )
       : 0;
   const eta = active ? formatEta(estimateEtaSec(active, now)) : null;
 
@@ -293,14 +317,18 @@ export const ActivityScreen = (): React.JSX.Element => {
           <Text style={styles.help}>
             {phaseLabel(active.phase)}
             {active.total > 0
-              ? ` · ${active.completed + active.failed} de ${active.total}`
+              ? activeWaiting
+                ? ` · ${active.completed} de ${active.total} listas${
+                    activePending > 0 ? ` · ${activePending} en espera` : ''
+                  }`
+                : ` · ${active.completed + active.failed} de ${active.total}`
               : ''}
             {eta ? ` · ${eta}` : ''}
             {active.legacy ? ' · modo clásico' : ''}
           </Text>
-          {operationWaitText(active.phase, active.nextAttemptAt, now) ? (
+          {operationWaitText(active.phase, activeNextAttemptAt, now) ? (
             <Text style={styles.waitText} accessibilityLiveRegion="polite">
-              {operationWaitText(active.phase, active.nextAttemptAt, now)}
+              {operationWaitText(active.phase, activeNextAttemptAt, now)}
             </Text>
           ) : null}
           {active.currentTitle ? (
@@ -339,7 +367,9 @@ export const ActivityScreen = (): React.JSX.Element => {
 
   return (
     <FlatList
-      data={ops.history}
+      data={ops.history.filter(
+        (item) => item.clientOperationId !== active?.clientOperationId,
+      )}
       keyExtractor={(item) => item.clientOperationId}
       contentContainerStyle={styles.list}
       ListHeaderComponent={header}

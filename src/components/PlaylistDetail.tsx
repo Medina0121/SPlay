@@ -17,6 +17,8 @@ import {
   findPlaylist,
   formatLocalTime,
   isRetryBlocked,
+  isWaitingPhase,
+  nextAttemptForEgress,
   operationWaitText,
   phaseLabel,
   type CareIssue,
@@ -148,6 +150,21 @@ export const PlaylistDetail = ({
       );
     },
   );
+  // Misma hora en detalle, Cuidado y Actividad: la del job
+  // reconciliado, o la de su salida en capabilities si el job no
+  // la trajo. Sin hora la espera parecía parcial terminal.
+  const activeNextAttemptAt =
+    ops.active?.nextAttemptAt ??
+    nextAttemptForEgress(
+      ops.capabilities?.youtubeEgresses,
+      ops.active?.egressId,
+    );
+  const activeWaiting =
+    ops.active !== null && isWaitingPhase(ops.active.phase);
+  const egressNextAttemptAt = nextAttemptForEgress(
+    ops.capabilities?.youtubeEgresses,
+    null,
+  );
 
   const playAll = (): void => {
     if (tracks.length === 0) return;
@@ -230,7 +247,7 @@ export const PlaylistDetail = ({
               {phaseLabel(ops.active.phase)}: {ops.active.playlistName}.{' '}
               {operationWaitText(
                 ops.active.phase,
-                ops.active.nextAttemptAt,
+                activeNextAttemptAt,
                 now,
               ) ?? 'Se sigue o se cancela desde Actividad.'}
             </Text>
@@ -240,6 +257,9 @@ export const PlaylistDetail = ({
               YouTube está limitando una salida de descarga. Reparar y buscar
               nuevas se pueden pedir igual: la operación queda en cola y
               espera su ventana.
+              {egressNextAttemptAt !== null
+                ? ` Próximo intento a las ${formatLocalTime(egressNextAttemptAt, now)}.`
+                : ''}
             </Text>
           ) : null}
           {ops.message ? (
@@ -466,7 +486,17 @@ export const PlaylistDetail = ({
                   .
                 </Text>
               ) : null}
-              {repair.blockedCount > 0 && repair.retryAt !== null ? (
+              {activeHere && activeWaiting ? (
+                <Text style={styles.waitText} accessibilityLiveRegion="polite">
+                  {operationWaitText(
+                    ops.active?.phase ?? 'waiting-window',
+                    activeNextAttemptAt,
+                    now,
+                  )}{' '}
+                  Las tarjetas de abajo son esa misma operación en curso, no
+                  un parcial terminado.
+                </Text>
+              ) : repair.blockedCount > 0 && repair.retryAt !== null ? (
                 <Text style={styles.waitText} accessibilityLiveRegion="polite">
                   YouTube bloqueó temporalmente las descargas del servidor de
                   casa; no es un problema de la playlist. Esas reparaciones
@@ -711,9 +741,11 @@ const CareRow = memo(
           {issue.title}
         </Text>
         <Text style={styles.help}>{issue.detail}</Text>
-        {issue.blocked && issue.retryAt !== null ? (
+        {issue.retryAt !== null && (issue.blocked || issue.waiting) ? (
           <Text style={styles.waitText}>
-            Esperando ventana hasta las {formatLocalTime(issue.retryAt)}.
+            {issue.waiting
+              ? `En curso: próximo intento a las ${formatLocalTime(issue.retryAt)}.`
+              : `Esperando ventana hasta las ${formatLocalTime(issue.retryAt)}.`}
           </Text>
         ) : null}
       </View>

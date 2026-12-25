@@ -402,6 +402,10 @@ export type CareIssue = {
   // Bloqueo temporal de YouTube: hasta cuándo no se reintenta.
   retryAt: number | null;
   blocked: boolean;
+  // La operación de esta playlist ya está en curso esperando
+  // ventana en el servidor: la tarjeta informa la hora del
+  // próximo intento, no pide pedirla de nuevo.
+  waiting?: boolean;
 };
 
 export const LOW_BITRATE_KBPS = 96;
@@ -553,6 +557,7 @@ export const dedupeCareIssues = (issues: CareIssue[]): CareIssue[] => {
             ? winner.retryAt
             : Math.max(winner.retryAt, loser.retryAt),
       blocked: winner.blocked || loser.blocked,
+      waiting: Boolean(winner.waiting || loser.waiting),
     });
   }
   return [...byKey.values()];
@@ -593,6 +598,15 @@ export const careRepairSummary = (issues: CareIssue[]): CareRepairSummary => {
   return { actions, enabled, blockedCount, retryAt };
 };
 
+// Operación activa de ESTA playlist esperando ventana en el
+// servidor (waiting_window/egress_limited persistente): sus
+// tarjetas de Cuidado muestran la misma espera y la misma hora
+// que el detalle y Actividad, y no se ofrecen como acción nueva.
+export type CareActiveWait = {
+  nextAttemptAt: number | null;
+  egressLimited: boolean;
+};
+
 // Calcula los pendientes desde el manifiesto + presencia real de
 // archivos (presentFiles: fileName en minúsculas que el escaneo vio).
 // No inventa: sin revisión remota no afirma "versión incorrecta".
@@ -607,6 +621,7 @@ export const careIssues = (
   // servidor de casa, así que también frena descargar o
   // reemplazar aquí (la letra no depende de YouTube).
   globalRetryAt: number | null = null,
+  activeWait: CareActiveWait | null = null,
 ): CareIssue[] => {
   const issues: CareIssue[] = [];
   const byIdentity = new Map<string, ManifestTrack[]>();
@@ -642,28 +657,53 @@ export const careIssues = (
     // 02:11 del día siguiente en la tarjeta mientras el
     // encabezado decía reintentar desde las 14:41 (2026-12-25).
     // Sin espera efectiva (null o vencida) manda la propia.
-    const retryAt =
-      needsYouTube && globalRetryAt === 0
+    // Operación activa esperando ventana: manda su nextAttemptAt
+    // (la misma hora del detalle y Actividad), aunque la espera
+    // efectiva sea 0 porque el servidor encola solo. Sin esto la
+    // tarjeta decía «se puede reparar ahora» sin hora mientras la
+    // operación ya estaba esperando (captura 2026-12-25 16:40).
+    const waiting = needsYouTube && activeWait !== null;
+    const retryAt = waiting
+      ? activeWait.nextAttemptAt
+      : needsYouTube && globalRetryAt === 0
         ? null
         : needsYouTube && globalRetryAt !== null && globalRetryAt > now
           ? globalRetryAt
           : ownRetryAt;
-    const blocked = retryAt !== null && retryAt > now;
+    const blocked = waiting || (retryAt !== null && retryAt > now);
+    const waitDetail = waiting
+      ? `${
+          activeWait.egressLimited
+            ? 'YouTube está limitando esta salida.'
+            : 'La operación está esperando ventana para descargar.'
+        } Ya está en curso y reintenta sola${
+          activeWait.nextAttemptAt !== null
+            ? ` a las ${formatLocalTime(activeWait.nextAttemptAt, now)}`
+            : ''
+        }; no hace falta pedirla de nuevo.`
+      : null;
     issues.push({
       kind,
       songId: track.songId,
       title: track.title,
-      detail: failure && !(needsYouTube && globalRetryAt === 0 && isYouTubeLimited(failure.reasonCode))
-        ? `${detail} ${failureDetail(failure.reasonCode)}`
-        : failure && needsYouTube && globalRetryAt === 0 && isYouTubeLimited(failure.reasonCode)
-          ? `${detail} Se puede reparar ahora: si YouTube limita la salida, la operación queda en cola y espera su ventana.`
-        : blocked
-          ? `${detail} ${failureDetail(YOUTUBE_BOT_CHECK)}`
-          : detail,
+      detail: waitDetail
+        ? `${detail} ${waitDetail}`
+        : failure && !(needsYouTube && globalRetryAt === 0 && isYouTubeLimited(failure.reasonCode))
+          ? `${detail} ${failureDetail(failure.reasonCode)}`
+          : failure && needsYouTube && globalRetryAt === 0 && isYouTubeLimited(failure.reasonCode)
+            ? `${detail} Se puede reparar ahora: si YouTube limita la salida, la operación queda en cola y espera su ventana.`
+          : blocked
+            ? `${detail} ${failureDetail(YOUTUBE_BOT_CHECK)}`
+            : detail,
       action,
-      reasonCode: failure?.reasonCode ?? (blocked ? YOUTUBE_BOT_CHECK : null),
+      reasonCode: waiting
+        ? activeWait.egressLimited
+          ? YOUTUBE_EGRESS_LIMITED
+          : (failure?.reasonCode ?? YOUTUBE_BOT_CHECK)
+        : (failure?.reasonCode ?? (blocked ? YOUTUBE_BOT_CHECK : null)),
       retryAt,
       blocked,
+      waiting,
     });
   };
 
@@ -980,6 +1020,15 @@ export type HistoryEntry = {
   completed: number;
   failed: number;
   errorCode: string | null;
+  // Job del servidor que la produjo: si una espera se cerró mal
+  // como parcial y el job sigue waiting en el servidor, al reabrir
+  // se reconcilia contra él y la entrada se reemplaza, no se
+  // duplica. Entradas viejas no lo traen (null).
+  jobId?: string | null;
+  nextAttemptAt?: number | null;
+  egressId?: string | null;
+  playlistLocalId?: string | null;
+  url?: string | null;
 };
 
 // Estado real de una entrada de historial. Entradas viejas
@@ -1194,6 +1243,11 @@ export const parseAttemptAt = (value: unknown): number | null => {
     return value < 100_000_000_000 ? Math.round(value * 1000) : Math.round(value);
   }
   if (typeof value === 'string' && value.trim()) {
+    // Epoch como texto («1766…» en s o ms): Date.parse no lo lee
+    // y la hora se perdía sin decir por qué.
+    if (/^\d+(\.\d+)?$/.test(value.trim())) {
+      return parseAttemptAt(Number(value.trim()));
+    }
     const parsed = Date.parse(value);
     return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
   }
@@ -1264,8 +1318,10 @@ export const egressStateText = (
   now: number = Date.now(),
 ): string => {
   const state = (egress.state ?? '').toLowerCase();
+  // La hora se muestra aunque ya haya vencido: si el servidor aún
+  // no retoma, ocultar la hora hacía parecer terminal la espera.
   const retry =
-    egress.nextAttemptAt !== null && egress.nextAttemptAt > now
+    egress.nextAttemptAt !== null
       ? ` Próximo intento a las ${formatLocalTime(egress.nextAttemptAt, now)}.`
       : '';
   if (
@@ -1301,16 +1357,32 @@ export const egressStateText = (
 // Espera de un job/operación del contrato nuevo, venga en la raíz
 // del job o dentro de operation{}. Servidor viejo: todo null y la
 // fase sale del status clásico.
+//
+// Precedencia (contrato spo corregido, 2026-12-25): el job en
+// waiting_window/egress_limited es persistente y reanuda solo a
+// nextAttemptAt. Esa espera manda sobre un status/phase
+// failed/partial/execute que la acompañe: cerrarla como parcial
+// terminal con Cuidado en 2 y sin hora fue la captura de las
+// 16:40. Solo cancelada manda sobre la espera, y un done en la
+// raíz manda sobre una espera anidada vieja. Servidor viejo:
+// failed + YOUTUBE_BOT_CHECK sin nextAttemptAt sigue terminal.
 export type OperationWait = {
   phase: OperationPhase;
   nextAttemptAt: number | null;
   egressId: string | null;
   errorCode: string | null;
+  // true si el job sigue vivo esperando ventana/salida.
+  waiting: boolean;
+  // true solo si el job terminó de verdad (done/failed/partial/
+  // cancelled sin espera viva que lo contradiga).
+  terminal: boolean;
 };
 
-export const operationWaitOf = (job: {
+export type OperationWaitJob = {
   status?: string | null;
   nextAttemptAt?: unknown;
+  nextRetryAt?: unknown;
+  retryAt?: unknown;
   egressId?: string | null;
   errorCode?: string | null;
   reasonCode?: string | null;
@@ -1319,33 +1391,148 @@ export const operationWaitOf = (job: {
     phase?: string | null;
     status?: string | null;
     nextAttemptAt?: unknown;
+    nextRetryAt?: unknown;
+    retryAt?: unknown;
     egressId?: string | null;
     errorCode?: string | null;
     reasonCode?: string | null;
   } | null;
-}): OperationWait => {
+};
+
+const waitingPhaseOf = (
+  value: string | null | undefined,
+): OperationPhase | null => {
+  if (value === 'waiting_window' || value === 'waiting-window' || value === 'waiting') {
+    return 'waiting-window';
+  }
+  if (value === 'egress_limited' || value === 'egress-limited') {
+    return 'egress-limited';
+  }
+  return null;
+};
+
+export const operationWaitOf = (job: OperationWaitJob): OperationWait => {
   const op = job.operation ?? null;
-  // operation.status (nuevo) y job.status describen lo mismo; el
-  // que traiga la espera manda sobre un phase/status genérico,
-  // pero un terminal del job manda sobre cualquier espera vieja.
+  const nextAttemptAt =
+    parseAttemptAt(job.nextAttemptAt) ??
+    parseAttemptAt(op?.nextAttemptAt) ??
+    parseAttemptAt(job.nextRetryAt) ??
+    parseAttemptAt(op?.nextRetryAt) ??
+    parseAttemptAt(job.retryAt) ??
+    parseAttemptAt(op?.retryAt);
+  const egressId = str(job.egressId) ?? str(op?.egressId);
+  const errorCode =
+    str(job.errorCode) ?? str(op?.errorCode) ??
+    str(job.reasonCode) ?? str(op?.reasonCode);
+  const cancelled =
+    job.status === 'cancelled' || job.status === 'canceled' ||
+    op?.status === 'cancelled' || op?.status === 'canceled';
+  if (cancelled) {
+    return {
+      phase: 'cancelled', nextAttemptAt, egressId, errorCode,
+      waiting: false, terminal: true,
+    };
+  }
+  // Espera declarada en raíz u operation (status o phase).
+  // egress_limited es más específico que waiting_window: si una
+  // capa dice salida limitada, ese es el mensaje y la hora.
+  const declaredCandidates = [
+    waitingPhaseOf(job.status),
+    waitingPhaseOf(op?.status),
+    waitingPhaseOf(op?.phase),
+  ];
+  const declaredWait =
+    declaredCandidates.find((phase) => phase === 'egress-limited') ??
+    declaredCandidates.find((phase) => phase !== null) ??
+    null;
+  // done en la raíz con espera solo anidada = espera vieja de un
+  // job que ya terminó; done no se resucita.
+  const rootDone = job.status === 'done';
+  // failed/partial + salida limitada + próximo intento programado
+  // = espera viva aunque el status aún diga failed/partial.
+  const impliedWait =
+    !rootDone &&
+    isEgressLimited(errorCode) &&
+    nextAttemptAt !== null &&
+    (job.status === 'failed' || job.status === 'error' ||
+      job.status === 'partial' || op?.status === 'failed' ||
+      op?.status === 'partial');
+  const waitPhase = rootDone && !waitingPhaseOf(job.status)
+    ? null
+    : (declaredWait ?? (impliedWait ? 'egress-limited' : null));
+  if (waitPhase) {
+    return {
+      phase: waitPhase,
+      nextAttemptAt,
+      egressId,
+      errorCode: errorCode ?? YOUTUBE_EGRESS_LIMITED,
+      waiting: true,
+      terminal: false,
+    };
+  }
+  const phase = operationPhaseFromServer(
+    op?.phase ?? op?.status,
+    job.status ?? op?.status ?? null,
+  );
   const terminal =
-    job.status === 'done' || job.status === 'failed' ||
-    job.status === 'error' || job.status === 'cancelled' ||
-    job.status === 'canceled';
-  const status = terminal
-    ? job.status
-    : op?.status === 'waiting_window' || op?.status === 'egress_limited'
-      ? op.status
-      : (job.status ?? op?.status ?? null);
+    rootDone ||
+    job.status === 'failed' || job.status === 'error' ||
+    job.status === 'partial' ||
+    phase === 'done' || phase === 'failed' || phase === 'cancelled';
   return {
-    phase: operationPhaseFromServer(op?.phase ?? op?.status, status),
-    nextAttemptAt:
-      parseAttemptAt(job.nextAttemptAt) ?? parseAttemptAt(op?.nextAttemptAt),
-    egressId: str(job.egressId) ?? str(op?.egressId),
-    errorCode:
-      str(job.errorCode) ?? str(op?.errorCode) ??
-      str(job.reasonCode) ?? str(op?.reasonCode),
+    phase: job.status === 'partial' ? 'failed' : phase,
+    nextAttemptAt,
+    egressId,
+    errorCode,
+    waiting: isWaitingPhase(phase) && !terminal,
+    terminal,
   };
+};
+
+// Único sitio que decide si un job terminó. Nada de sets
+// terminales repartidos: un waiting jamás se cierra como parcial.
+export const jobIsTerminal = (job: OperationWaitJob): boolean =>
+  operationWaitOf(job).terminal;
+
+// Reconcilia la espera recién leída con la operación persistida:
+// un evento/poll que omite nextAttemptAt o egressId no borra la
+// hora ya conocida mientras siga esperando; al salir de la espera
+// (descargando/terminal) la hora vieja se limpia.
+export const reconcileOperationWait = (
+  prev: Pick<ActiveOperation, 'nextAttemptAt' | 'egressId' | 'errorCode'> | null,
+  wait: OperationWait,
+): Pick<ActiveOperation, 'phase' | 'nextAttemptAt' | 'egressId' | 'errorCode'> => ({
+  phase: wait.phase,
+  nextAttemptAt: wait.waiting
+    ? (wait.nextAttemptAt ?? prev?.nextAttemptAt ?? null)
+    : wait.terminal
+      ? wait.nextAttemptAt
+      : null,
+  egressId: wait.egressId ?? (wait.waiting ? (prev?.egressId ?? null) : null),
+  errorCode: wait.errorCode ?? (wait.waiting ? (prev?.errorCode ?? null) : null),
+});
+
+// Hora de la salida asignada según capabilities, respaldo cuando
+// el job/evento no trae nextAttemptAt pero sí egressId.
+export const nextAttemptForEgress = (
+  egresses: EgressHealth[] | null | undefined,
+  egressId: string | null | undefined,
+): number | null => {
+  if (!egresses || egresses.length === 0) return null;
+  const byId = egressId
+    ? egresses.find((egress) => egress.id === egressId)
+    : undefined;
+  if (byId) return byId.nextAttemptAt;
+  // Sin id (o id que capabilities no conoce): si una sola salida
+  // está limitada con hora, esa es la hora de la espera.
+  const limited = egresses.filter(
+    (egress) =>
+      egress.nextAttemptAt !== null &&
+      ['limited', 'egress_limited', 'egress-limited', 'waiting',
+        'waiting_window', 'waiting-window', 'cooldown', 'bot_check']
+        .includes((egress.state ?? '').toLowerCase()),
+  );
+  return limited.length === 1 ? limited[0].nextAttemptAt : null;
 };
 
 // Texto de espera para la operación activa. Tercera persona, hora
@@ -1355,10 +1542,15 @@ export const operationWaitText = (
   nextAttemptAt: number | null,
   now: number = Date.now(),
 ): string | null => {
+  // Con hora conocida se muestra siempre, también si ya venció y
+  // el servidor aún no retoma: sin hora la espera parecía un
+  // parcial terminal (captura 2026-12-25 16:40).
   const retry =
-    nextAttemptAt !== null && nextAttemptAt > now
-      ? ` El próximo intento es a las ${formatLocalTime(nextAttemptAt, now)}.`
-      : '';
+    nextAttemptAt === null
+      ? ''
+      : nextAttemptAt > now
+        ? ` El próximo intento es a las ${formatLocalTime(nextAttemptAt, now)}.`
+        : ` El próximo intento era a las ${formatLocalTime(nextAttemptAt, now)} y reanuda en cuanto el servidor lo retome.`;
   switch (phase) {
     case 'queued':
       return `En cola en el servidor de casa.${retry} No hace falta insistir: la operación sigue sola.`;
@@ -1605,6 +1797,11 @@ export const sanitizeHistory = (raw: unknown): HistoryEntry[] => {
       completed: Math.max(0, Math.floor(num(entry.completed) ?? 0)),
       failed: Math.max(0, Math.floor(num(entry.failed) ?? 0)),
       errorCode: str(entry.errorCode),
+      jobId: str(entry.jobId),
+      nextAttemptAt: parseAttemptAt(entry.nextAttemptAt),
+      egressId: str(entry.egressId),
+      playlistLocalId: str(entry.playlistLocalId),
+      url: str(entry.url),
     });
   }
   return out
