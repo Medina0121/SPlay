@@ -22,6 +22,7 @@ import { decodeInvite, encodeInvite } from '../services/manifestCore';
 import { FocusPressable } from '../components/ui';
 import { SleepTimerControl } from '../components/SleepTimer';
 import { CastButton } from '../components/CastSheet';
+import { EgressHealthList } from '../components/EgressHealth';
 import { requestUpdateCheck } from '../services/updates';
 
 export const SettingsScreen = (): React.JSX.Element => {
@@ -38,6 +39,9 @@ export const SettingsScreen = (): React.JSX.Element => {
 
   useEffect(() => {
     secureStoreAvailable().then(setSecureOk).catch(() => setSecureOk(false));
+    // Salud de salidas fresca al abrir Ajustes.
+    ops.refreshCapabilities().catch(() => undefined);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const chooseFolder = async (): Promise<void> => {
@@ -217,6 +221,7 @@ export const SettingsScreen = (): React.JSX.Element => {
           </FocusPressable>
         </View>
         <Text style={styles.help}>{healthText}</Text>
+        <EgressHealthList egresses={ops.capabilities?.youtubeEgresses} />
         <Text style={styles.help}>
           {secureOk === false
             ? 'Este dispositivo no ofrece custodia segura: el emparejamiento se guarda en el almacenamiento de la app.'

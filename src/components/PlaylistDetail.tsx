@@ -17,6 +17,8 @@ import {
   findPlaylist,
   formatLocalTime,
   isRetryBlocked,
+  operationWaitText,
+  phaseLabel,
   type CareIssue,
   type ManifestPlaylist,
   type RepairActionType,
@@ -132,6 +134,20 @@ export const PlaylistDetail = ({
     ops.active !== null &&
     playlist !== null &&
     ops.active.playlistLocalId === playlist.localId;
+  // Servidor nuevo con salidas: Reparar/descargar se pide ya y el
+  // servidor encola/espera ventana. La espera local por pista solo
+  // frena contra servidor viejo, donde insistir alarga el bloqueo.
+  const hasEgressContract = Array.isArray(ops.capabilities?.youtubeEgresses);
+  const egressLimited = (ops.capabilities?.youtubeEgresses ?? []).some(
+    (egress) => {
+      const state = (egress.state ?? '').toLowerCase();
+      return (
+        state === 'limited' || state === 'egress_limited' ||
+        state === 'waiting' || state === 'waiting_window' ||
+        state === 'cooldown' || state === 'bot_check'
+      );
+    },
+  );
 
   const playAll = (): void => {
     if (tracks.length === 0) return;
@@ -211,8 +227,19 @@ export const PlaylistDetail = ({
           ) : null}
           {ops.active ? (
             <Text style={styles.careBadge} accessibilityLiveRegion="polite">
-              Operación en curso: {ops.active.playlistName}. Se sigue o se
-              cancela desde Actividad.
+              {phaseLabel(ops.active.phase)}: {ops.active.playlistName}.{' '}
+              {operationWaitText(
+                ops.active.phase,
+                ops.active.nextAttemptAt,
+                now,
+              ) ?? 'Se sigue o se cancela desde Actividad.'}
+            </Text>
+          ) : null}
+          {!ops.active && egressLimited ? (
+            <Text style={styles.careBadge}>
+              YouTube está limitando una salida de descarga. Reparar y buscar
+              nuevas se pueden pedir igual: la operación queda en cola y
+              espera su ventana.
             </Text>
           ) : null}
           {ops.message ? (
@@ -537,7 +564,8 @@ export const PlaylistDetail = ({
         const expanded = selectedTrack === item.id;
         const downloadBlocked =
           botRetryAt !== null ||
-          isRetryBlocked(manifestTrack?.lastFailure ?? null, now);
+          (!hasEgressContract &&
+            isRetryBlocked(manifestTrack?.lastFailure ?? null, now));
         return (
           <View style={styles.rowWrap}>
             <View style={[styles.row, app.current?.id === item.id && styles.rowCurrent]}>
@@ -685,7 +713,7 @@ const CareRow = memo(
         <Text style={styles.help}>{issue.detail}</Text>
         {issue.blocked && issue.retryAt !== null ? (
           <Text style={styles.waitText}>
-            En espera hasta las {formatLocalTime(issue.retryAt)}.
+            Esperando ventana hasta las {formatLocalTime(issue.retryAt)}.
           </Text>
         ) : null}
       </View>
@@ -705,7 +733,7 @@ const CareRow = memo(
         >
           <Text style={styles.smallBtnText}>
             {issue.blocked
-              ? 'En espera'
+              ? 'Esperando ventana'
               : issue.action === 'lyrics'
                 ? 'Letra'
                 : issue.action === 'replace-audio'

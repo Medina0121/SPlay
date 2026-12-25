@@ -20,6 +20,15 @@ import {
   operationReasonCodeOf,
   sanitizeHistory,
   YOUTUBE_BOT_CHECK,
+  YOUTUBE_EGRESS_LIMITED,
+  sanitizeEgresses,
+  egressDisplayName,
+  egressStateText,
+  operationWaitOf,
+  operationWaitText,
+  operationPhaseFromServer,
+  phaseLabel,
+  parseAttemptAt,
   knownTracksPayload,
   estimateEtaSec,
   encodeInvite,
@@ -334,7 +343,7 @@ test('PO token activo levanta espera local; circuito servidor manda', () => {
   const pl = playlist({ tracks: [track({ fileName: null, lastFailure: failureRecord(null, YOUTUBE_BOT_CHECK, 0) })] });
   const issues = careIssues(pl, new Set(), 1000, 0);
   assert.equal(issues[0].blocked, false);
-  assert.match(issues[0].detail, /ya acepta reintentar/);
+  assert.match(issues[0].detail, /Se puede reparar ahora/);
 });
 
 test('arranque: capabilities frescas reconcilian espera vieja y nunca callan', () => {
@@ -484,4 +493,180 @@ test('hora local 24 h: 14:41 no es 02:41 y la espera de mañana lleva fecha', ()
   const localOnly = careIssues(pl, new Set(), now, null);
   assert.equal(localOnly[0].retryAt, localRetryAt);
   assert.equal(formatLocalTime(localOnly[0].retryAt, now), '02:11 del 26 dic');
+});
+
+test('salidas: saneado sin IP/host y nombres sin id crudo', () => {
+  // Servidor viejo: el campo no viene -> null, no se inventa salud.
+  assert.equal(sanitizeEgresses(undefined), null);
+  assert.equal(sanitizeEgresses(null), null);
+  assert.deepEqual(sanitizeEgresses([]), []);
+  const now = Date.parse('2026-12-25T14:13:00-06:00');
+  const next = Date.parse('2026-12-25T14:41:00-06:00');
+  const egresses = sanitizeEgresses([
+    {
+      id: 'casa-1', kind: 'direct', state: 'limited',
+      nextAttemptAt: new Date(next).toISOString(),
+      poAvailable: true, proxyConfigured: false,
+      ip: '203.0.113.9', host: 'secreto.invalid', accessCode: 'no',
+    },
+    {
+      id: 'warp-1', kind: 'warp', state: 'available',
+      nextAttemptAt: null, poAvailable: false, proxyConfigured: true,
+    },
+    { id: 'raro', kind: 'inventado', state: '???', nextAttemptAt: 'basura' },
+    'basura',
+  ]);
+  assert.equal(egresses.length, 3);
+  assert.deepEqual(Object.keys(egresses[0]).sort(), [
+    'id', 'kind', 'nextAttemptAt', 'poAvailable', 'proxyConfigured', 'state',
+  ]);
+  assert.equal(egresses[0].nextAttemptAt, next);
+  assert.equal(egressDisplayName(egresses[0], 0, egresses), 'Salida principal');
+  assert.equal(egressDisplayName(egresses[1], 1, egresses), 'Salida alterna');
+  assert.equal(egressDisplayName(egresses[2], 2, egresses), 'Salida 3');
+  assert.match(egressStateText(egresses[0], now), /YouTube está limitando esta salida/);
+  assert.match(egressStateText(egresses[0], now), /Próximo intento a las 14:41/);
+  assert.equal(egressStateText(egresses[1], now), 'Lista para descargar.');
+  assert.equal(egressStateText(egresses[2], now), 'Estado no confirmado.');
+  // nextAttemptAt en epoch s y ms se normaliza igual.
+  assert.equal(parseAttemptAt(next / 1000), next);
+  assert.equal(parseAttemptAt(next), next);
+  assert.equal(parseAttemptAt('no-es-fecha'), null);
+});
+
+test('espera del job: waiting no es fallo y trae hora local', () => {
+  const now = Date.parse('2026-12-25T14:13:00-06:00');
+  const next = Date.parse('2026-12-25T14:41:00-06:00');
+  assert.equal(operationPhaseFromServer('execute', 'waiting_window'), 'waiting-window');
+  assert.equal(operationPhaseFromServer('execute', 'egress_limited'), 'egress-limited');
+  assert.equal(operationPhaseFromServer(null, 'queued'), 'queued');
+  assert.equal(operationPhaseFromServer(null, 'downloading'), 'downloading');
+  // Terminal manda sobre la espera guardada.
+  assert.equal(operationPhaseFromServer('waiting_window', 'failed'), 'failed');
+  assert.equal(operationPhaseFromServer('waiting_window', 'done'), 'done');
+  assert.equal(phaseLabel('queued'), 'En cola');
+  assert.equal(phaseLabel('waiting-window'), 'Esperando ventana');
+  assert.equal(phaseLabel('egress-limited'), 'YouTube está limitando esta salida');
+
+  const wait = operationWaitOf({
+    status: 'egress_limited',
+    nextAttemptAt: new Date(next).toISOString(),
+    egressId: 'casa-1',
+    errorCode: YOUTUBE_EGRESS_LIMITED,
+    operation: { kind: 'repair', phase: 'execute', status: 'egress_limited' },
+  });
+  assert.equal(wait.phase, 'egress-limited');
+  assert.equal(wait.nextAttemptAt, next);
+  assert.equal(wait.egressId, 'casa-1');
+  assert.equal(wait.errorCode, YOUTUBE_EGRESS_LIMITED);
+  // También dentro de operation{} y con status solo ahí.
+  const nested = operationWaitOf({
+    status: 'running',
+    operation: {
+      kind: 'repair', phase: 'execute', status: 'waiting_window',
+      nextAttemptAt: next, egressId: 'warp-1',
+      errorCode: YOUTUBE_EGRESS_LIMITED,
+    },
+  });
+  assert.equal(nested.phase, 'waiting-window');
+  assert.equal(nested.nextAttemptAt, next);
+  // Terminal del job manda sobre una espera anidada vieja.
+  assert.equal(operationWaitOf({
+    status: 'done',
+    operation: { kind: 'repair', phase: 'execute', status: 'waiting_window' },
+  }).phase, 'done');
+  // Servidor viejo: sin campos nuevos, fase clásica y todo null.
+  const legacy = operationWaitOf({
+    status: 'running', operation: { kind: 'download', phase: 'execute' },
+  });
+  assert.equal(legacy.phase, 'downloading');
+  assert.equal(legacy.nextAttemptAt, null);
+  assert.equal(legacy.egressId, null);
+
+  const text = operationWaitText('egress-limited', next, now);
+  assert.match(text, /YouTube está limitando esta salida/);
+  assert.match(text, /próximo intento es a las 14:41/);
+  assert.match(text, /No es un problema de la playlist/);
+  assert.match(operationWaitText('waiting-window', next, now), /Esperando ventana/);
+  assert.match(operationWaitText('queued', null, now), /En cola/);
+  assert.equal(operationWaitText('downloading', next, now), null);
+  assert.match(humanError(YOUTUBE_EGRESS_LIMITED), /limitando esta salida/);
+  assert.equal(operationReasonCodeOf({
+    errorCode: 'OPERATION_PARTIAL',
+    tracks: [{ status: 'failed', reasonCode: YOUTUBE_EGRESS_LIMITED }],
+  }), YOUTUBE_EGRESS_LIMITED);
+});
+
+test('servidor nuevo encola: Reparar no se bloquea; viejo sí espera', () => {
+  const now = Date.parse('2026-12-25T14:13:00-06:00');
+  const localRetryAt = now + 30 * 60_000;
+  const egresses = sanitizeEgresses([
+    { id: 'casa-1', kind: 'direct', state: 'limited', nextAttemptAt: localRetryAt },
+  ]);
+  // Con salidas, la espera efectiva es 0: el servidor programa el
+  // reintento, la app no convierte la espera en fallo inmediato.
+  assert.equal(
+    effectiveBotCheckRetryAt(localRetryAt, { youtubeEgresses: egresses }, now),
+    0,
+  );
+  const allowed = operationStartDecision({
+    kind: 'repair',
+    actions: [{ songId: '1', type: 'download-missing' }],
+    mode: 'v2',
+    caps: { youtubeEgresses: egresses },
+    localRetryAt,
+    now,
+  });
+  assert.equal(allowed.allowed, true);
+  assert.equal(allowed.actions.length, 1);
+  // Cuidado con espera efectiva 0: una tarjeta, sin bloquear y sin
+  // duplicar por el fallo egress anterior.
+  const pl = playlist({
+    tracks: [track({
+      fileName: null,
+      lyricsState: 'unknown',
+      lastFailure: failureRecord(null, YOUTUBE_EGRESS_LIMITED, now),
+    })],
+  });
+  const issues = careIssues(pl, new Set(), now + 1000, 0);
+  assert.equal(issues.length, 1);
+  assert.equal(issues[0].blocked, false);
+  assert.equal(careRepairSummary(issues).enabled.length, 1);
+  // Servidor viejo (sin egresses): la espera local sigue mandando.
+  assert.equal(
+    effectiveBotCheckRetryAt(localRetryAt, { youtubeEgresses: null }, now),
+    localRetryAt,
+  );
+  const blocked = operationStartDecision({
+    kind: 'repair',
+    actions: [{ songId: '1', type: 'download-missing' }],
+    mode: 'v2',
+    caps: { youtubeEgresses: null },
+    localRetryAt,
+    now,
+  });
+  assert.equal(blocked.allowed, false);
+  assert.equal(blocked.reason, 'bot-check');
+});
+
+test('operación en espera persiste y se reconcilia al reabrir', () => {
+  const next = Date.parse('2026-12-25T14:41:00-06:00');
+  const saved = sanitizeActiveOperation({
+    clientOperationId: 'op-wait', jobId: 'job-1', kind: 'repair',
+    phase: 'egress-limited', playlistName: 'Prueba', total: 7,
+    completed: 5, failed: 0, nextAttemptAt: next, egressId: 'casa-1',
+    errorCode: YOUTUBE_EGRESS_LIMITED, legacy: false,
+  });
+  assert.equal(saved.phase, 'egress-limited');
+  assert.equal(saved.nextAttemptAt, next);
+  assert.equal(saved.egressId, 'casa-1');
+  assert.equal(saved.jobId, 'job-1');
+  // Operación guardada por una versión anterior: campos nuevos null.
+  const old = sanitizeActiveOperation({
+    clientOperationId: 'op-old', kind: 'download', phase: 'downloading',
+  });
+  assert.equal(old.nextAttemptAt, null);
+  assert.equal(old.egressId, null);
+  // Sin ETA inventado mientras espera, aunque haya ritmo previo.
+  assert.equal(estimateEtaSec({ ...saved, completed: 5 }, next), null);
 });

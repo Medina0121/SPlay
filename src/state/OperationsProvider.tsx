@@ -24,13 +24,17 @@ import {
   effectiveBotCheckRetryAt,
   careIssues,
   failureRecord,
-  isBotCheck,
+  isEgressLimited,
+  isWaitingPhase,
+  isYouTubeLimited,
   findPlaylist,
   findPlaylistByFolder,
   findPlaylistBySource,
   knownTracksPayload,
   localSongId,
-  operationPhaseFromServer,
+  operationWaitOf,
+  operationWaitText,
+  parseAttemptAt,
   serverLyricsStateToLocal,
   matchLocalToRemote,
   operationOutcomeStatus,
@@ -46,7 +50,6 @@ import {
   type ManifestPlaylist,
   type ManifestTrack,
   type OperationKind,
-  type OperationPhase,
   type RepairActionType,
 } from '../services/manifestCore';
 import {
@@ -137,11 +140,11 @@ export const useOperations = (): OperationsState => {
 
 const TERMINAL = new Set(['done', 'failed', 'error', 'cancelled', 'canceled']);
 
-// Fases del servidor: queued|metadata|plan|execute|done; el
-// status terminal del job manda sobre la última fase guardada.
-const phaseFromJob = (job: JobDetail): OperationPhase =>
-  operationPhaseFromServer(job.operation?.phase, job.status);
-
+// Fases del servidor: queued|metadata|plan|execute|done y, en el
+// contrato nuevo, status queued|waiting_window|egress_limited|
+// downloading|done|failed. El status terminal manda; las esperas
+// mandan sobre la fase guardada. operationWaitOf lee además
+// nextAttemptAt/egressId/errorCode de raíz u operation{}.
 const trackCounts = (job: JobDetail): { total: number; completed: number; failed: number } => {
   const total = job.summary?.total || job.tracks.length;
   // 'present' = ya estaba en el dispositivo (check/refresh): cuenta
@@ -412,9 +415,9 @@ export const OperationsProvider = ({
               // Bot-check de la pista, o de la operación si esta
               // pista falló en el servidor. Un fallo de importación
               // local no se disfraza de bot-check ajeno.
-              const botCode = isBotCheck(jobTrack.reasonCode)
+              const botCode = isYouTubeLimited(jobTrack.reasonCode)
                 ? jobTrack.reasonCode
-                : jobTrack.status === 'failed' && isBotCheck(operationReason)
+                : jobTrack.status === 'failed' && isYouTubeLimited(operationReason)
                   ? operationReason
                   : null;
               const reasonCode =
@@ -502,7 +505,8 @@ export const OperationsProvider = ({
       const failedJob =
         (job.status === 'failed' || job.status === 'error') && !partialJob;
       const operationReason = operationReasonCodeOf(job);
-      const botBlocked = isBotCheck(operationReason);
+      const botBlocked = isYouTubeLimited(operationReason);
+      const egressLimited = isEgressLimited(operationReason);
       let imported: ImportedTrackResult[] = [];
       let importFailed = false;
 
@@ -602,15 +606,19 @@ export const OperationsProvider = ({
       } else if (status === 'partial') {
         setMessage(
           botBlocked
-            ? `${playlist?.name ?? op.playlistName} quedó parcial: ${counts.failed} canción(es) no se pudieron bajar porque YouTube bloqueó temporalmente las descargas del servidor de casa. No es un problema de la playlist; se reintenta más tarde desde Cuidado.`
+            ? egressLimited
+              ? `${playlist?.name ?? op.playlistName} quedó parcial: ${counts.failed} canción(es) no se pudieron bajar porque YouTube está limitando esta salida. No es un problema de la playlist; desde Cuidado se pide de nuevo y la operación espera su ventana.`
+              : `${playlist?.name ?? op.playlistName} quedó parcial: ${counts.failed} canción(es) no se pudieron bajar porque YouTube bloqueó temporalmente las descargas del servidor de casa. No es un problema de la playlist; se reintenta más tarde desde Cuidado.`
             : `${playlist?.name ?? op.playlistName} quedó parcial: ${counts.failed} canción(es) con problema. El detalle está en Cuidado.`,
         );
         finishDownloadNotification({
           ok: false,
           title: `${playlist?.name ?? op.playlistName} quedó parcial`,
-          body: botBlocked
-            ? 'YouTube bloqueó temporalmente las descargas del servidor de casa. Se reintenta más tarde desde Cuidado.'
-            : 'Algunas canciones quedaron con problema. El detalle está en Cuidado.',
+          body: egressLimited
+            ? 'YouTube está limitando esta salida. Desde Cuidado se pide de nuevo y espera su ventana.'
+            : botBlocked
+                ? 'YouTube bloqueó temporalmente las descargas del servidor de casa. Se reintenta más tarde desde Cuidado.'
+                : 'Algunas canciones quedaron con problema. El detalle está en Cuidado.',
         });
       } else if (status === 'cancelled') {
         setMessage('Operación cancelada. Lo ya guardado se conserva.');
@@ -619,9 +627,11 @@ export const OperationsProvider = ({
         setMessage(
           importFailed
             ? 'Se descargó, pero no se pudo guardar todo. Se reintenta desde Actividad o Cuidado.'
-            : botBlocked
-              ? 'YouTube bloqueó temporalmente las descargas del servidor de casa. No es un problema de la playlist; se espera y se reintenta más tarde desde Cuidado.'
-              : 'La operación no se completó. El detalle quedó en Actividad.',
+            : egressLimited
+              ? 'YouTube está limitando esta salida y la operación no se completó. No es un problema de la playlist; desde Cuidado se pide de nuevo y espera su ventana.'
+              : botBlocked
+                  ? 'YouTube bloqueó temporalmente las descargas del servidor de casa. No es un problema de la playlist; se espera y se reintenta más tarde desde Cuidado.'
+                  : 'La operación no se completó. El detalle quedó en Actividad.',
         );
         finishDownloadNotification({
           ok: false,
@@ -647,20 +657,31 @@ export const OperationsProvider = ({
           const counts = trackCounts(job);
           const currentTitle =
             job.tracks.find((t) => t.status === 'downloading')?.title ?? null;
+          // Espera viva (queued/waiting_window/egress_limited): se
+          // persiste fase + próximo intento + salida y se sigue
+          // escuchando. No es terminal, no entra a historial y no
+          // marca fallos en Cuidado.
+          const wait = operationWaitOf(job);
           patchActive({
             jobId,
-            phase: phaseFromJob(job),
+            phase: wait.phase,
             playlistName: job.collection?.name ?? op.playlistName,
             total: counts.total,
             completed: counts.completed,
             failed: counts.failed,
-            currentTitle,
+            currentTitle: isWaitingPhase(wait.phase) ? null : currentTitle,
+            nextAttemptAt: wait.nextAttemptAt,
+            egressId: wait.egressId,
+            errorCode: isWaitingPhase(wait.phase)
+              ? wait.errorCode
+              : (activeRef.current?.errorCode ?? null),
           });
           showDownloadProgress({
             collectionName: job.collection?.name ?? op.playlistName,
             done: counts.completed,
             total: counts.total,
             currentTitle,
+            statusText: operationWaitText(wait.phase, wait.nextAttemptAt),
           });
           if (TERMINAL.has(job.status)) {
             stopped = true;
@@ -681,12 +702,45 @@ export const OperationsProvider = ({
         current.baseUrl,
         jobId,
         (event) => {
-          if (event.type === 'operation' && event.operation.phase) {
+          if (event.type === 'status') {
+            // waiting_window/egress_limited por SSE: espera viva,
+            // no cierre. El polling confirma conteos y terminal.
+            const wait = operationWaitOf({
+              status: event.status,
+              nextAttemptAt: event.nextAttemptAt,
+              egressId: event.egressId,
+              errorCode: event.errorCode,
+            });
             patchActive({
-              phase: phaseFromJob({
-                operation: { kind: '', phase: event.operation.phase },
-                status: '',
-              } as JobDetail),
+              phase: wait.phase,
+              nextAttemptAt: wait.nextAttemptAt,
+              egressId: wait.egressId,
+              errorCode: wait.errorCode,
+              currentTitle: isWaitingPhase(wait.phase)
+                ? null
+                : (activeRef.current?.currentTitle ?? null),
+            });
+            pollOnce().catch(() => undefined);
+          } else if (
+            event.type === 'operation' &&
+            (event.operation.phase || event.operation.status)
+          ) {
+            const wait = operationWaitOf({
+              status: event.operation.status ?? '',
+              operation: {
+                kind: event.operation.kind ?? '',
+                phase: event.operation.phase ?? '',
+                status: event.operation.status,
+                nextAttemptAt: event.operation.nextAttemptAt,
+                egressId: event.operation.egressId,
+                errorCode: event.operation.errorCode,
+              },
+            });
+            patchActive({
+              phase: wait.phase,
+              nextAttemptAt: wait.nextAttemptAt,
+              egressId: wait.egressId,
+              errorCode: wait.errorCode,
             });
           } else if (
             event.type === 'track' ||
@@ -698,7 +752,17 @@ export const OperationsProvider = ({
           ) {
             pollOnce().catch(() => undefined);
           } else if (event.type === 'error') {
-            patchActive({ errorCode: event.errorCode ?? 'unknown' });
+            // YOUTUBE_EGRESS_LIMITED puede anunciar la espera, no
+            // el fin: se guarda el motivo y el polling decide si
+            // el job sigue vivo (waiting) o terminó.
+            patchActive({
+              errorCode: event.errorCode ?? 'unknown',
+              nextAttemptAt:
+                parseAttemptAt(event.nextAttemptAt) ??
+                (activeRef.current?.nextAttemptAt ?? null),
+              egressId:
+                event.egressId ?? (activeRef.current?.egressId ?? null),
+            });
             pollOnce().catch(() => undefined);
           }
         },
@@ -761,8 +825,23 @@ export const OperationsProvider = ({
               cleanupRef.current = null;
               await finishOperation(existing, job);
             } else {
+              // Sigue viva (quizá esperando ventana): se reconcilia
+              // la espera guardada y NO se lanza otra encima.
+              const wait = operationWaitOf(job);
+              patchActive({
+                phase: wait.phase,
+                nextAttemptAt: wait.nextAttemptAt,
+                egressId: wait.egressId,
+                errorCode: wait.errorCode,
+              });
+              const waitText = operationWaitText(
+                wait.phase,
+                wait.nextAttemptAt,
+              );
               setMessage(
-                `Ya hay una operación en curso: ${existing.playlistName}. Se espera a que termine o se cancela desde Actividad.`,
+                waitText
+                  ? `Ya hay una operación en curso: ${existing.playlistName}. ${waitText}`
+                  : `Ya hay una operación en curso: ${existing.playlistName}. Se espera a que termine o se cancela desde Actividad.`,
               );
               return;
             }
@@ -848,6 +927,8 @@ export const OperationsProvider = ({
         failed: 0,
         currentTitle: null,
         errorCode: null,
+        nextAttemptAt: null,
+        egressId: null,
         legacy: !useV2,
       };
       setActiveBoth(op);
@@ -868,8 +949,35 @@ export const OperationsProvider = ({
               current.settings.accessCode,
             )
           : await createJob(current.baseUrl, input.url, current.settings.accessCode);
-        const withJob = { ...op, jobId: created.id };
+        // Puede nacer en cola o esperando ventana: se guarda tal
+        // cual, sin pintarlo como fallo ni como descarga activa.
+        const wait = operationWaitOf({
+          status: created.status,
+          nextAttemptAt: created.nextAttemptAt,
+          egressId: created.egressId,
+          errorCode: created.errorCode,
+          operation: created.operation
+            ? {
+                kind: created.operation.kind,
+                phase: created.operation.phase,
+                status: created.operation.status,
+                nextAttemptAt: created.operation.nextAttemptAt,
+                egressId: created.operation.egressId,
+                errorCode: created.operation.errorCode,
+              }
+            : null,
+        });
+        const withJob: ActiveOperation = {
+          ...op,
+          jobId: created.id,
+          phase: wait.phase,
+          nextAttemptAt: wait.nextAttemptAt,
+          egressId: wait.egressId,
+          errorCode: wait.errorCode,
+        };
         setActiveBoth(withJob);
+        const waitText = operationWaitText(wait.phase, wait.nextAttemptAt);
+        if (waitText && wait.phase !== 'queued') setMessage(waitText);
         watchJob(withJob, created.id);
       } catch (err) {
         const errorCode = errorCodeOf(err);
@@ -889,9 +997,11 @@ export const OperationsProvider = ({
         setMessage(
           errorCode === 'unauthorized'
             ? 'El código de acceso no es correcto. Se revisa en Ajustes, Descargas.'
-            : isBotCheck(errorCode)
-              ? 'YouTube bloqueó temporalmente las descargas del servidor de casa. No es un problema de la playlist; se espera y se reintenta más tarde.'
-              : errorCode === 'rate-limited'
+            : isEgressLimited(errorCode)
+              ? 'YouTube está limitando esta salida. No es un problema de la playlist; la operación se pide de nuevo y espera su ventana.'
+              : isYouTubeLimited(errorCode)
+                  ? 'YouTube bloqueó temporalmente las descargas del servidor de casa. No es un problema de la playlist; se espera y se reintenta más tarde.'
+                  : errorCode === 'rate-limited'
                 ? 'Se alcanzó el límite de descargas por ahora. Se reintenta en un rato.'
                 : errorCode === 'invalid-url'
                   ? 'Ese link no es válido. Se pega un link de playlist, álbum o canción de Spotify.'
@@ -900,7 +1010,7 @@ export const OperationsProvider = ({
         refreshCapabilities().catch(() => undefined);
       }
     },
-    [finishOperation, presentFilesFor, pushHistory, refreshCapabilities, setActiveBoth, watchJob],
+    [finishOperation, patchActive, presentFilesFor, pushHistory, refreshCapabilities, setActiveBoth, watchJob],
   );
 
   const runOperation = useCallback(
@@ -1115,6 +1225,16 @@ export const OperationsProvider = ({
           setMessage('No se pudo leer la playlist de origen. Se revisa el link y se reintenta.');
           return null;
         }
+        if (!TERMINAL.has(job.status)) {
+          // Sigue en cola/esperando ventana: no se finge una
+          // comparación con la lista a medias.
+          const wait = operationWaitOf(job);
+          setMessage(
+            operationWaitText(wait.phase, wait.nextAttemptAt) ??
+              'La lectura de la playlist sigue en curso en el servidor. Se reintenta en un rato.',
+          );
+          return null;
+        }
         const collection = current.collections.find((c) => c.name === collectionName);
         const localFiles = (collection?.tracks ?? []).map((t) => ({
           fileName: t.fileName,
@@ -1308,7 +1428,15 @@ export const OperationsProvider = ({
           // El job sigue en el servidor: se reanuda la escucha.
           setActiveBoth(savedOp);
           watchJob(savedOp, savedOp.jobId);
-          setMessage('Se recuperó la operación que estaba en curso.');
+          const waitText = operationWaitText(
+            savedOp.phase,
+            savedOp.nextAttemptAt,
+          );
+          setMessage(
+            waitText
+              ? `Se recuperó la operación que estaba en curso. ${waitText}`
+              : 'Se recuperó la operación que estaba en curso.',
+          );
         } else {
           pushHistory({
             clientOperationId: savedOp.clientOperationId,

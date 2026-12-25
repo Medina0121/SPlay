@@ -135,15 +135,24 @@ export type OperationResultCounts = {
 export type JobDetail = {
   id: string;
   url: string;
+  // Clásico: queued|running|done|failed|cancelled. Contrato nuevo
+  // de salidas: queued|waiting_window|egress_limited|downloading|
+  // done|failed. waiting_window/egress_limited NO son terminales:
+  // el servidor reintenta solo a nextAttemptAt.
   status: string;
   createdAt: string;
   tracks: JobTrack[];
   summary: JobSummary | null;
   error: string | null;
   errorCode?: string | null;
-  // Motivo exacto de la operación (p. ej. YOUTUBE_BOT_CHECK),
-  // también por pista en JobTrack.reasonCode.
+  // Motivo exacto de la operación (p. ej. YOUTUBE_BOT_CHECK o
+  // YOUTUBE_EGRESS_LIMITED), también por pista en
+  // JobTrack.reasonCode.
   reasonCode?: string | null;
+  // Contrato nuevo: próximo intento programado (ISO o epoch) y
+  // salida asignada (interno, no se muestra crudo).
+  nextAttemptAt?: string | number | null;
+  egressId?: string | null;
   collection?: JobCollection | null;
   clientOperationId?: string | null;
   apiVersion?: number;
@@ -152,6 +161,10 @@ export type JobDetail = {
     kind: string;
     // phase: queued|metadata|plan|execute|done
     phase: string;
+    // status nuevo, si el servidor lo manda dentro de operation.
+    status?: string | null;
+    nextAttemptAt?: string | number | null;
+    egressId?: string | null;
     reasonCode?: string | null;
     errorCode?: string | null;
     plan?: OperationPlanCounts | null;

@@ -16,13 +16,16 @@ import {
   formatLocalTime,
   historyStatusOf,
   humanError,
-  isBotCheck,
+  isEgressLimited,
+  isYouTubeLimited,
   operationKindLabel,
+  operationWaitText,
   phaseLabel,
   type HistoryEntry,
 } from '../services/manifestCore';
 import { parseSpotifyKind } from '../services/spoApi';
 import { FocusPressable } from '../components/ui';
+import { EgressHealthList } from '../components/EgressHealth';
 
 const HistoryRow = memo(({ item }: { item: HistoryEntry }): React.JSX.Element => {
   // Parcial jamás en verde: algo listo y algo con problema se
@@ -60,9 +63,11 @@ const HistoryRow = memo(({ item }: { item: HistoryEntry }): React.JSX.Element =>
             ? `${item.completed} de ${item.total} listas`
             : status === 'partial'
               ? `Parcial: ${item.completed} de ${item.total} listas · ${item.failed} con problema${
-                  isBotCheck(item.errorCode)
-                    ? ' · YouTube bloqueó temporalmente las descargas del servidor de casa; se reintenta más tarde desde Cuidado'
-                    : ''
+                  isEgressLimited(item.errorCode)
+                    ? ' · YouTube está limitando esta salida; desde Cuidado se pide de nuevo y espera su ventana'
+                    : isYouTubeLimited(item.errorCode)
+                      ? ' · YouTube bloqueó temporalmente las descargas del servidor de casa; se reintenta más tarde desde Cuidado'
+                      : ''
                 }`
               : status === 'cancelled'
                 ? 'Cancelada; lo guardado se conserva.'
@@ -84,6 +89,12 @@ export const ActivityScreen = (): React.JSX.Element => {
   const [now, setNow] = useState(() => Date.now());
   const kind = parseSpotifyKind(url);
   const active = ops.active;
+
+  useEffect(() => {
+    // Salud de salidas fresca al abrir Actividad.
+    ops.refreshCapabilities().catch(() => undefined);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   useEffect(() => {
     if (!active && !ops.botCheckRetryAt) return undefined;
@@ -154,6 +165,16 @@ export const ActivityScreen = (): React.JSX.Element => {
           <Ionicons name="refresh" size={18} color={colors.cyan} />
         </FocusPressable>
       </View>
+
+      {ops.capabilities?.youtubeEgresses &&
+      ops.capabilities.youtubeEgresses.length > 0 ? (
+        <View style={styles.card}>
+          <EgressHealthList
+            egresses={ops.capabilities.youtubeEgresses}
+            now={now}
+          />
+        </View>
+      ) : null}
 
       <View style={styles.card}>
         <Text style={styles.cardTitle}>Descargar desde Spotify</Text>
@@ -277,6 +298,11 @@ export const ActivityScreen = (): React.JSX.Element => {
             {eta ? ` · ${eta}` : ''}
             {active.legacy ? ' · modo clásico' : ''}
           </Text>
+          {operationWaitText(active.phase, active.nextAttemptAt, now) ? (
+            <Text style={styles.waitText} accessibilityLiveRegion="polite">
+              {operationWaitText(active.phase, active.nextAttemptAt, now)}
+            </Text>
+          ) : null}
           {active.currentTitle ? (
             <Text style={styles.help} numberOfLines={1}>
               Ahora: {active.currentTitle}

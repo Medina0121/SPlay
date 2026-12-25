@@ -411,8 +411,25 @@ export const LOW_BITRATE_KBPS = 96;
 // y por operación (job/operation reasonCode o errorCode).
 export const YOUTUBE_BOT_CHECK = 'YOUTUBE_BOT_CHECK';
 
+// Contrato nuevo de salidas (egress): YouTube limita UNA salida de
+// descarga, no «el servidor» entero. El job no falla de inmediato:
+// queda queued/waiting_window/egress_limited en el servidor, que
+// reintenta solo a nextAttemptAt. Este código solo llega como
+// fallo si la operación termina sin lograrlo; mientras espera, la
+// app lo muestra como espera, jamás como error ni como parcial.
+export const YOUTUBE_EGRESS_LIMITED = 'YOUTUBE_EGRESS_LIMITED';
+
 export const isBotCheck = (code: string | null | undefined): boolean =>
   code === YOUTUBE_BOT_CHECK;
+
+export const isEgressLimited = (code: string | null | undefined): boolean =>
+  code === YOUTUBE_EGRESS_LIMITED;
+
+// Ambos códigos son «YouTube está limitando la descarga»: para
+// backoff local, historial y Cuidado se tratan igual; el texto
+// humano distingue salida limitada de bloqueo clásico.
+export const isYouTubeLimited = (code: string | null | undefined): boolean =>
+  isBotCheck(code) || isEgressLimited(code);
 
 // Espera antes de reintentar tras un bot-check. Insistir de
 // inmediato solo alarga el bloqueo: primera vez media hora y
@@ -435,7 +452,7 @@ export const botCheckBackoffMs = (attempts: number): number =>
 export const retryAtForFailure = (
   failure: ManifestTrack['lastFailure'],
 ): number | null => {
-  if (!failure || !isBotCheck(failure.reasonCode)) return null;
+  if (!failure || !isYouTubeLimited(failure.reasonCode)) return null;
   if (failure.nextRetryAt) return failure.nextRetryAt;
   return failure.at + botCheckBackoffMs(failure.attempts ?? 1);
 };
@@ -456,11 +473,11 @@ export const failureRecord = (
   reasonCode: string,
   now: number,
 ): NonNullable<ManifestTrack['lastFailure']> => {
-  if (!isBotCheck(reasonCode)) {
+  if (!isYouTubeLimited(reasonCode)) {
     return { at: now, reasonCode, attempts: 1, nextRetryAt: null };
   }
   const attempts =
-    prev && isBotCheck(prev.reasonCode) ? (prev.attempts ?? 1) + 1 : 1;
+    prev && isYouTubeLimited(prev.reasonCode) ? (prev.attempts ?? 1) + 1 : 1;
   return {
     at: now,
     reasonCode,
@@ -474,6 +491,8 @@ export const failureRecord = (
 // servidor de casa, no un problema de la playlist ni de la canción.
 export const failureDetail = (reasonCode: string | null): string => {
   switch (reasonCode) {
+    case YOUTUBE_EGRESS_LIMITED:
+      return 'YouTube está limitando esta salida de descarga. No es un problema de la playlist: la operación espera su ventana y reintenta sola.';
     case YOUTUBE_BOT_CHECK:
       return 'YouTube bloqueó temporalmente las descargas del servidor de casa. No es un problema de la playlist: se espera y se reintenta más tarde.';
     case 'not-found':
@@ -634,10 +653,10 @@ export const careIssues = (
       kind,
       songId: track.songId,
       title: track.title,
-      detail: failure && !(needsYouTube && globalRetryAt === 0 && isBotCheck(failure.reasonCode))
+      detail: failure && !(needsYouTube && globalRetryAt === 0 && isYouTubeLimited(failure.reasonCode))
         ? `${detail} ${failureDetail(failure.reasonCode)}`
-        : failure && needsYouTube && globalRetryAt === 0 && isBotCheck(failure.reasonCode)
-          ? `${detail} El servidor de casa ya acepta reintentar ahora.`
+        : failure && needsYouTube && globalRetryAt === 0 && isYouTubeLimited(failure.reasonCode)
+          ? `${detail} Se puede reparar ahora: si YouTube limita la salida, la operación queda en cola y espera su ventana.`
         : blocked
           ? `${detail} ${failureDetail(YOUTUBE_BOT_CHECK)}`
           : detail,
@@ -870,6 +889,8 @@ export const trackFilesOf = (track: {
 
 export type OperationPhase =
   | 'queued'
+  | 'waiting-window'
+  | 'egress-limited'
   | 'metadata'
   | 'planning'
   | 'downloading'
@@ -878,10 +899,21 @@ export type OperationPhase =
   | 'failed'
   | 'cancelled';
 
+// Esperas vivas del servidor nuevo: la operación sigue en curso y
+// reintenta sola. Nunca se pintan como fallo ni se cierran como
+// parcial; la app solo informa y no insiste.
+export const isWaitingPhase = (phase: OperationPhase): boolean =>
+  phase === 'queued' || phase === 'waiting-window' || phase === 'egress-limited';
+
 // Fase del servidor (operation.phase: queued|metadata|plan|
 // execute|done) + status del job -> fase interna. El status
 // terminal manda: un job failed/cancelled puede conservar la
 // última fase (execute/done) y no debe leerse como en curso.
+// Contrato nuevo: status (u operation.status) puede ser queued|
+// waiting_window|egress_limited|downloading|done|failed; las
+// esperas mandan sobre la fase guardada (execute) porque describen
+// lo que pasa ahora. Servidor viejo no manda esos status y todo
+// sigue como antes.
 export const operationPhaseFromServer = (
   phase: string | null | undefined,
   status: string | null | undefined,
@@ -889,8 +921,16 @@ export const operationPhaseFromServer = (
   if (status === 'cancelled' || status === 'canceled') return 'cancelled';
   if (status === 'failed' || status === 'error') return 'failed';
   if (status === 'done') return 'done';
+  if (status === 'egress_limited' || status === 'egress-limited') {
+    return 'egress-limited';
+  }
+  if (status === 'waiting_window' || status === 'waiting-window') {
+    return 'waiting-window';
+  }
   const raw = phase ?? status;
   if (raw === 'queued' || raw === 'pending') return 'queued';
+  if (raw === 'waiting_window' || raw === 'waiting-window') return 'waiting-window';
+  if (raw === 'egress_limited' || raw === 'egress-limited') return 'egress-limited';
   if (raw === 'metadata') return 'metadata';
   if (raw === 'planning' || raw === 'plan') return 'planning';
   if (raw === 'importing') return 'importing';
@@ -917,6 +957,13 @@ export type ActiveOperation = {
   failed: number;
   currentTitle: string | null;
   errorCode: string | null;
+  // Contrato nuevo: próximo intento que el servidor ya programó
+  // (epoch ms) y salida asignada. Se persisten con la operación
+  // para que al reabrir la app la espera se reconcilie contra el
+  // job sin inventar hora ni duplicar la operación. El egressId
+  // es interno: nunca se muestra tal cual.
+  nextAttemptAt: number | null;
+  egressId: string | null;
   // true si corre contra un servidor viejo (descarga clásica).
   legacy: boolean;
 };
@@ -948,7 +995,7 @@ export const historyStatusOf = (
     entry.status === 'partial' ||
     entry.failed > 0 ||
     entry.errorCode === 'OPERATION_PARTIAL' ||
-    isBotCheck(entry.errorCode)
+    isYouTubeLimited(entry.errorCode)
   ) {
     return 'partial';
   }
@@ -988,6 +1035,7 @@ export const operationReasonCodeOf = (job: {
       .filter((t) => t.status === 'failed')
       .map((t) => t.reasonCode),
   ];
+  if (codes.some((code) => isEgressLimited(code))) return YOUTUBE_EGRESS_LIMITED;
   if (codes.some((code) => isBotCheck(code))) return YOUTUBE_BOT_CHECK;
   return job.errorCode ?? job.operation?.errorCode ?? job.reasonCode ?? null;
 };
@@ -1013,7 +1061,7 @@ export const botCheckRetryAt = (
     }
   }
   for (const entry of history) {
-    if (isBotCheck(entry.errorCode)) {
+    if (isYouTubeLimited(entry.errorCode)) {
       consider(entry.finishedAt + botCheckBackoffMs(1));
     }
   }
@@ -1028,6 +1076,11 @@ export type BotCheckCapabilities = {
   youtubeBotCheckCircuitOpen?: boolean | null;
   youtubeBotCheckRetryAfterSec?: number | null;
   youtubeBotCheckRetryAt?: string | null;
+  // Contrato nuevo: capabilities.youtube.egresses ya saneado.
+  // null/ausente = servidor viejo (espera local clásica); arreglo
+  // (aunque vacío) = el servidor encola y espera solo, así que la
+  // app no bloquea Reparar ni descarga por su cuenta.
+  youtubeEgresses?: EgressHealth[] | null;
 };
 
 // Capabilities frescas mandan sobre la espera guardada: tras un
@@ -1039,6 +1092,11 @@ export const effectiveBotCheckRetryAt = (
   caps: BotCheckCapabilities | null,
   now: number,
 ): number | null => {
+  // Servidor nuevo con salidas: él encola (queued), espera ventana
+  // y reintenta a su nextAttemptAt. Bloquear además en la app
+  // convertiría una espera programada en un «fallo» para la
+  // persona; 0 = se puede pedir ya, el servidor decide la ventana.
+  if (Array.isArray(caps?.youtubeEgresses)) return 0;
   if (caps?.youtubeBotCheckCircuitOpen === false && (caps.youtubeBotCheckRetryAfterSec ?? 0) <= 0) {
     return 0;
   }
@@ -1111,6 +1169,208 @@ export const formatLocalDateTime = (
   return `${date.getDate()} ${MONTHS_ES[date.getMonth()]}${year}, ${clockText(date)}`;
 };
 
+// ── Salidas de descarga (egress) ──────────────────────────────────
+// capabilities.youtube.egresses[] del servidor nuevo:
+// {id,kind,state,nextAttemptAt,poAvailable,proxyConfigured}.
+// Se sanea a solo esos campos: si el servidor mandara IP, host o
+// cualquier detalle de red, aquí se descarta y jamás llega a la UI.
+// id/kind tampoco se muestran crudos: se traducen a nombres de
+// salida en tercera persona.
+
+export type EgressHealth = {
+  id: string | null;
+  kind: string | null;
+  state: string | null;
+  nextAttemptAt: number | null;
+  poAvailable: boolean;
+  proxyConfigured: boolean;
+};
+
+// nextAttemptAt puede venir ISO, epoch ms o epoch s según el
+// servidor; todo se normaliza a epoch ms o null si no se entiende.
+export const parseAttemptAt = (value: unknown): number | null => {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    // Segundos epoch rondan 1.7e9; milisegundos, 1.7e12.
+    return value < 100_000_000_000 ? Math.round(value * 1000) : Math.round(value);
+  }
+  if (typeof value === 'string' && value.trim()) {
+    const parsed = Date.parse(value);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  }
+  return null;
+};
+
+// null = el campo no vino (servidor viejo). Arreglo = contrato
+// nuevo, aunque venga vacío o con entradas inservibles.
+export const sanitizeEgresses = (raw: unknown): EgressHealth[] | null => {
+  if (!Array.isArray(raw)) return null;
+  const out: EgressHealth[] = [];
+  for (const entry of raw) {
+    if (!isRecord(entry)) continue;
+    out.push({
+      id: str(entry.id),
+      kind: str(entry.kind),
+      state: str(entry.state),
+      nextAttemptAt: parseAttemptAt(entry.nextAttemptAt),
+      poAvailable: entry.poAvailable === true,
+      proxyConfigured: entry.proxyConfigured === true,
+    });
+  }
+  return out;
+};
+
+const EGRESS_KIND_NAMES: Record<string, string> = {
+  direct: 'Salida principal',
+  principal: 'Salida principal',
+  home: 'Salida principal',
+  main: 'Salida principal',
+  warp: 'Salida alterna',
+  proxy: 'Salida alterna',
+  alternate: 'Salida alterna',
+  backup: 'Salida alterna',
+  local: 'Salida local',
+  phone: 'Salida del teléfono',
+  mobile: 'Salida del teléfono',
+};
+
+// Nombre visible de una salida, sin id ni host: por tipo conocido
+// o por orden. Si dos salidas comparten nombre se numeran.
+export const egressDisplayName = (
+  egress: EgressHealth,
+  index: number,
+  all: EgressHealth[],
+): string => {
+  const base =
+    EGRESS_KIND_NAMES[(egress.kind ?? '').toLowerCase()] ?? `Salida ${index + 1}`;
+  const same = all.filter(
+    (other) =>
+      (EGRESS_KIND_NAMES[(other.kind ?? '').toLowerCase()] ?? '') === base,
+  ).length;
+  if (same <= 1 || base.startsWith('Salida ') && /\d+$/.test(base)) return base;
+  const ordinal =
+    all
+      .slice(0, index + 1)
+      .filter(
+        (other) =>
+          (EGRESS_KIND_NAMES[(other.kind ?? '').toLowerCase()] ?? '') === base,
+      ).length;
+  return `${base} ${ordinal}`;
+};
+
+// Estado de una salida en lenguaje humano y tercera persona, con
+// la hora local del próximo intento cuando el servidor la conoce.
+export const egressStateText = (
+  egress: EgressHealth,
+  now: number = Date.now(),
+): string => {
+  const state = (egress.state ?? '').toLowerCase();
+  const retry =
+    egress.nextAttemptAt !== null && egress.nextAttemptAt > now
+      ? ` Próximo intento a las ${formatLocalTime(egress.nextAttemptAt, now)}.`
+      : '';
+  if (
+    state === 'available' || state === 'ready' || state === 'ok' ||
+    state === 'healthy' || state === 'idle' || state === 'active' ||
+    state === 'downloading'
+  ) {
+    return 'Lista para descargar.';
+  }
+  if (
+    state === 'limited' || state === 'egress_limited' ||
+    state === 'egress-limited' || state === 'bot_check' ||
+    state === 'bot-check' || state === 'cooldown' ||
+    state === 'rate_limited' || state === 'blocked'
+  ) {
+    return `YouTube está limitando esta salida.${retry}`;
+  }
+  if (
+    state === 'waiting' || state === 'waiting_window' ||
+    state === 'waiting-window' || state === 'queued'
+  ) {
+    return `Esperando ventana.${retry}`;
+  }
+  if (
+    state === 'unavailable' || state === 'down' || state === 'offline' ||
+    state === 'disabled' || state === 'error'
+  ) {
+    return `No disponible por ahora.${retry}`;
+  }
+  return 'Estado no confirmado.';
+};
+
+// Espera de un job/operación del contrato nuevo, venga en la raíz
+// del job o dentro de operation{}. Servidor viejo: todo null y la
+// fase sale del status clásico.
+export type OperationWait = {
+  phase: OperationPhase;
+  nextAttemptAt: number | null;
+  egressId: string | null;
+  errorCode: string | null;
+};
+
+export const operationWaitOf = (job: {
+  status?: string | null;
+  nextAttemptAt?: unknown;
+  egressId?: string | null;
+  errorCode?: string | null;
+  reasonCode?: string | null;
+  operation?: {
+    kind?: string | null;
+    phase?: string | null;
+    status?: string | null;
+    nextAttemptAt?: unknown;
+    egressId?: string | null;
+    errorCode?: string | null;
+    reasonCode?: string | null;
+  } | null;
+}): OperationWait => {
+  const op = job.operation ?? null;
+  // operation.status (nuevo) y job.status describen lo mismo; el
+  // que traiga la espera manda sobre un phase/status genérico,
+  // pero un terminal del job manda sobre cualquier espera vieja.
+  const terminal =
+    job.status === 'done' || job.status === 'failed' ||
+    job.status === 'error' || job.status === 'cancelled' ||
+    job.status === 'canceled';
+  const status = terminal
+    ? job.status
+    : op?.status === 'waiting_window' || op?.status === 'egress_limited'
+      ? op.status
+      : (job.status ?? op?.status ?? null);
+  return {
+    phase: operationPhaseFromServer(op?.phase ?? op?.status, status),
+    nextAttemptAt:
+      parseAttemptAt(job.nextAttemptAt) ?? parseAttemptAt(op?.nextAttemptAt),
+    egressId: str(job.egressId) ?? str(op?.egressId),
+    errorCode:
+      str(job.errorCode) ?? str(op?.errorCode) ??
+      str(job.reasonCode) ?? str(op?.reasonCode),
+  };
+};
+
+// Texto de espera para la operación activa. Tercera persona, hora
+// local y sin pedir insistencia: el servidor reintenta solo.
+export const operationWaitText = (
+  phase: OperationPhase,
+  nextAttemptAt: number | null,
+  now: number = Date.now(),
+): string | null => {
+  const retry =
+    nextAttemptAt !== null && nextAttemptAt > now
+      ? ` El próximo intento es a las ${formatLocalTime(nextAttemptAt, now)}.`
+      : '';
+  switch (phase) {
+    case 'queued':
+      return `En cola en el servidor de casa.${retry} No hace falta insistir: la operación sigue sola.`;
+    case 'waiting-window':
+      return `Esperando ventana para descargar.${retry} No hace falta insistir ni dejar la app abierta: al reabrirla, el estado se reconcilia.`;
+    case 'egress-limited':
+      return `YouTube está limitando esta salida. La operación espera su ventana y reintenta sola.${retry} No es un problema de la playlist.`;
+    default:
+      return null;
+  }
+};
+
 // Decisión única al tocar Descargar/Reparar, con capabilities
 // recién leídas. Nunca devuelve un rechazo sin motivo visible:
 // conexión/código/servidor viejo se nombran como lo que son, no
@@ -1174,7 +1434,11 @@ export const operationStartDecision = (input: {
 export const phaseLabel = (phase: OperationPhase): string => {
   switch (phase) {
     case 'queued':
-      return 'En espera';
+      return 'En cola';
+    case 'waiting-window':
+      return 'Esperando ventana';
+    case 'egress-limited':
+      return 'YouTube está limitando esta salida';
     case 'metadata':
       return 'Leyendo la playlist';
     case 'planning':
@@ -1208,6 +1472,9 @@ export const operationKindLabel = (kind: OperationKind): string => {
 // ETA honesto: solo con al menos 2 pistas completadas y ritmo
 // medible; si no, null (la UI no inventa minutos).
 export const estimateEtaSec = (op: ActiveOperation, now: number): number | null => {
+  // En cola/esperando ventana no hay ritmo que medir: el tiempo
+  // transcurrido es espera del servidor, no descarga.
+  if (isWaitingPhase(op.phase)) return null;
   if (op.total <= 0 || op.completed < 2 || op.completed >= op.total) return null;
   const elapsedSec = (now - op.startedAt) / 1000;
   if (elapsedSec < 5) return null;
@@ -1253,6 +1520,8 @@ export const humanError = (errorCode: string | null): string => {
       return 'Sin conexión con el servicio de descargas. Se revisa la conexión y se reintenta.';
     case 'rate-limited':
       return 'Se alcanzó el límite de descargas por ahora. Se reintenta en un rato.';
+    case YOUTUBE_EGRESS_LIMITED:
+      return 'YouTube está limitando esta salida de descarga. No es un problema de la playlist: la operación espera su ventana y reintenta sola.';
     case YOUTUBE_BOT_CHECK:
       return 'YouTube bloqueó temporalmente las descargas del servidor de casa. No es un problema de la playlist: se espera y se reintenta más tarde.';
     case 'OPERATION_PARTIAL':
@@ -1283,7 +1552,8 @@ export const sanitizeActiveOperation = (raw: unknown): ActiveOperation | null =>
       ? raw.kind
       : 'download';
   const phases: OperationPhase[] = [
-    'queued', 'metadata', 'planning', 'downloading', 'importing',
+    'queued', 'waiting-window', 'egress-limited', 'metadata',
+    'planning', 'downloading', 'importing',
     'done', 'failed', 'cancelled',
   ];
   const phase = phases.includes(raw.phase as OperationPhase)
@@ -1304,6 +1574,8 @@ export const sanitizeActiveOperation = (raw: unknown): ActiveOperation | null =>
     failed: Math.max(0, Math.floor(num(raw.failed) ?? 0)),
     currentTitle: str(raw.currentTitle),
     errorCode: str(raw.errorCode),
+    nextAttemptAt: parseAttemptAt(raw.nextAttemptAt),
+    egressId: str(raw.egressId),
     legacy: raw.legacy === true,
   };
 };

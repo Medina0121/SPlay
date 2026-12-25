@@ -44,6 +44,9 @@ export type DownloadProgress = {
   total: number;
   // Pista que está bajando ahora, si se conoce.
   currentTitle?: string | null;
+  // Espera del servidor (en cola/esperando ventana/salida
+  // limitada): manda sobre el conteo, que estaría detenido.
+  statusText?: string | null;
 };
 
 let setupDone = false;
@@ -102,6 +105,12 @@ const progressText = (progress: DownloadProgress): { title: string; body: string
     progress.total > 0
       ? `${progress.done} de ${progress.total} listas`
       : 'Preparando la descarga…';
+  if (progress.statusText) {
+    return {
+      title: progress.collectionName ?? 'Descargas',
+      body: progress.statusText,
+    };
+  }
   const body = progress.currentTitle ? `${count} · ${progress.currentTitle}` : count;
   return { title, body };
 };

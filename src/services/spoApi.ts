@@ -20,6 +20,10 @@
 // metadata, no tracks)/operation/plan/status/error/done,
 // cancelación y archivos audio/.lrc/.lyrics.txt. Fixture
 // compartida: tests/fixtures/splay-contract-v2.json.
+// Contrato de salidas: capabilities.youtube.egresses[] y job/
+// operation status queued|waiting_window|egress_limited|
+// downloading|done|failed, con nextAttemptAt/egressId y
+// errorCode YOUTUBE_EGRESS_LIMITED. Esperar no es fallar.
 // Servidor viejo sin capabilities = descarga clásica.
 // Al terminar, la app importa a la subcarpeta interna de la
 // playlist con staging verificado y respaldo al reemplazar.
@@ -35,14 +39,18 @@ import {
 import { parseLrc } from './lrc';
 import {
   buildOperationBody,
+  sanitizeEgresses,
   serverLyricsStateToLocal,
   trackFilesOf,
 } from './manifestCore';
 import type {
+  EgressHealth,
   KnownTrackPayload,
   OperationKind,
   RepairActionType,
 } from './manifestCore';
+
+export type { EgressHealth };
 
 export type { KnownTrackPayload };
 
@@ -135,12 +143,25 @@ export const checkServer = async (baseUrl: string, accessCode?: string): Promise
 
 export type CreatedJob = {
   id: string;
+  // Nuevo: queued|waiting_window|egress_limited|downloading|…
+  // Una reparación puede nacer ya esperando ventana: eso no es
+  // un fallo, es la cola del servidor trabajando.
   status: string;
   position: number;
+  nextAttemptAt?: string | number | null;
+  egressId?: string | null;
+  errorCode?: string | null;
   apiVersion?: number;
   clientOperationId?: string | null;
   deduplicated?: boolean;
-  operation?: { kind: string; phase: string } | null;
+  operation?: {
+    kind: string;
+    phase: string;
+    status?: string | null;
+    nextAttemptAt?: string | number | null;
+    egressId?: string | null;
+    errorCode?: string | null;
+  } | null;
 };
 
 export const createJob = async (baseUrl: string, url: string, accessCode?: string): Promise<CreatedJob> => {
@@ -172,6 +193,10 @@ export type Capabilities = {
   youtubeBotCheckCircuitOpen: boolean | null;
   youtubeBotCheckRetryAfterSec: number | null;
   youtubeBotCheckRetryAt: string | null;
+  // Contrato nuevo de salidas, ya saneado (sin IP/host). null =
+  // servidor viejo sin youtube.egresses: se conserva la espera
+  // local clásica. Arreglo = el servidor encola y espera solo.
+  youtubeEgresses: EgressHealth[] | null;
 };
 
 export const getCapabilities = async (
@@ -232,6 +257,7 @@ export const getCapabilities = async (
           : null,
       youtubeBotCheckRetryAt:
         botCheck && typeof botCheck.retryAt === 'string' ? botCheck.retryAt : null,
+      youtubeEgresses: sanitizeEgresses(youtube.egresses ?? body.egresses),
     };
   } catch (err) {
     // 404 = servidor viejo sin v2. Otro error (401/red) se propaga
@@ -322,15 +348,29 @@ export const safeDecode = (value: string): string => {
   }
 };
 
+// Campos de espera del contrato nuevo, si el evento los trae.
+export type JobWaitFields = {
+  nextAttemptAt?: string | number | null;
+  egressId?: string | null;
+  errorCode?: string | null;
+};
+
 export type JobEvent =
   | { type: 'line'; text: string }
   | { type: 'track'; track: JobTrack }
   | { type: 'tracks'; tracks: JobTrack[] }
   | { type: 'collection'; collection: JobCollection }
-  | { type: 'status'; status: string }
-  | { type: 'done'; status: string }
-  | { type: 'error'; message: string; errorCode?: string | null }
-  | { type: 'operation'; operation: { kind?: string; phase?: string } }
+  | ({ type: 'status'; status: string } & JobWaitFields)
+  | ({ type: 'done'; status: string } & JobWaitFields)
+  | ({ type: 'error'; message: string } & JobWaitFields)
+  | {
+      type: 'operation';
+      operation: {
+        kind?: string;
+        phase?: string;
+        status?: string | null;
+      } & JobWaitFields;
+    }
   | { type: 'plan'; plan: unknown }
   | { type: 'metadata'; progress: Record<string, unknown> };
 
@@ -388,21 +428,51 @@ export const subscribeJobEvents = (
         } else if (eventType === 'collection') {
           const collection = parsed.collection as JobCollection | undefined;
           if (collection?.name) onEvent({ type: 'collection', collection });
-        } else if (eventType === 'status') {
-          onEvent({ type: 'status', status: String(parsed.status ?? '') });
-        } else if (eventType === 'done') {
-          onEvent({ type: 'done', status: String(parsed.status ?? 'done') });
+        } else if (eventType === 'status' || eventType === 'done') {
+          // status puede ser waiting_window/egress_limited: no es
+          // terminal, trae nextAttemptAt/egressId para la UI.
+          const wait = {
+            nextAttemptAt:
+              typeof parsed.nextAttemptAt === 'string' ||
+              typeof parsed.nextAttemptAt === 'number'
+                ? parsed.nextAttemptAt
+                : null,
+            egressId:
+              typeof parsed.egressId === 'string' ? parsed.egressId : null,
+            errorCode:
+              typeof parsed.errorCode === 'string' ? parsed.errorCode : null,
+          };
+          if (eventType === 'status') {
+            onEvent({ type: 'status', status: String(parsed.status ?? ''), ...wait });
+          } else {
+            onEvent({
+              type: 'done',
+              status: String(parsed.status ?? 'done'),
+              ...wait,
+            });
+          }
         } else if (eventType === 'error') {
           onEvent({
             type: 'error',
             message: String(parsed.error ?? 'Error del job.'),
             errorCode:
               typeof parsed.errorCode === 'string' ? parsed.errorCode : null,
+            nextAttemptAt:
+              typeof parsed.nextAttemptAt === 'string' ||
+              typeof parsed.nextAttemptAt === 'number'
+                ? parsed.nextAttemptAt
+                : null,
+            egressId:
+              typeof parsed.egressId === 'string' ? parsed.egressId : null,
           });
         } else if (eventType === 'operation') {
           const operation = (parsed.operation ?? parsed) as {
             kind?: string;
             phase?: string;
+            status?: string | null;
+            nextAttemptAt?: string | number | null;
+            egressId?: string | null;
+            errorCode?: string | null;
           };
           onEvent({ type: 'operation', operation });
         } else if (eventType === 'plan') {
