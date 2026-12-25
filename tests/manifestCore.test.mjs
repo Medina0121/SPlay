@@ -30,7 +30,13 @@ import {
   humanError,
   sanitizeActiveOperation,
   serverModeForProbe,
+  formatLocalTime,
+  formatLocalDateTime,
 } from '../src/services/manifestCore.ts';
+
+// Las horas se prueban en la zona de Arturo: sin fijarla, la
+// suite pasaría en UTC y no atraparía un «02:11» por 14:11.
+process.env.TZ = 'America/Mexico_City';
 
 const track = (over = {}) => ({
   songId: 'abc',
@@ -409,4 +415,73 @@ test('contrato: reasonCode bot-check por pista u operación manda', () => {
     errorCode: 'OPERATION_PARTIAL',
     tracks: [{ status: 'failed', reasonCode: 'not-found' }],
   }), 'OPERATION_PARTIAL');
+});
+
+test('hora local 24 h: 14:41 no es 02:41 y la espera de mañana lleva fecha', () => {
+  // Captura 2026-12-25 14:13 CST: encabezado «desde las 14:41» y
+  // tarjeta «hasta las 02:11». 02:11 era la espera local escalada
+  // (12 h desde las 14:11, día siguiente) sin fecha, no una
+  // conversión UTC; y el formato es-MX de 12 h dejaba 14:11 como
+  // «2:11 p.m.» (sin p.m. en Hermes, «02:11» ambiguo).
+  const now = Date.parse('2026-12-25T14:13:00-06:00');
+  const serverRetryAt = Date.parse('2026-12-25T14:41:00-06:00');
+  const localRetryAt = Date.parse('2026-12-26T02:11:00-06:00');
+  assert.equal(formatLocalTime(serverRetryAt, now), '14:41');
+  assert.equal(
+    formatLocalTime(Date.parse('2026-12-25T14:11:00-06:00'), now),
+    '14:11',
+  );
+  // Instante ISO en UTC del servidor: se muestra local, no 20:41.
+  assert.equal(formatLocalTime(Date.parse('2026-12-25T20:41:00Z'), now), '14:41');
+  assert.equal(formatLocalTime(localRetryAt, now), '02:11 del 26 dic');
+  assert.equal(
+    formatLocalTime(Date.parse('2026-12-25T00:05:00-06:00'), now),
+    '00:05',
+  );
+  assert.equal(
+    formatLocalTime(Date.parse('2026-12-25T12:00:00-06:00'), now),
+    '12:00',
+  );
+  assert.equal(formatLocalDateTime(serverRetryAt, now), '25 dic, 14:41');
+  // Mensaje al tocar Reparar: misma hora 24 h que el encabezado.
+  const blocked = operationStartDecision({
+    kind: 'repair',
+    actions: [{ songId: '1', type: 'download-missing' }],
+    mode: 'v2',
+    localRetryAt,
+    now,
+    caps: {
+      youtubePoTokenAvailable: true,
+      youtubeBotCheckCircuitOpen: true,
+      youtubeBotCheckRetryAfterSec: 28 * 60,
+      youtubeBotCheckRetryAt: new Date(serverRetryAt).toISOString(),
+    },
+  });
+  assert.equal(blocked.allowed, false);
+  assert.equal(blocked.retryAt, serverRetryAt);
+  assert.match(blocked.message, /Se reintenta desde las 14:41;/);
+  assert.doesNotMatch(blocked.message, /02:41|p\.m\./);
+  // Tarjeta de Cuidado: con la espera efectiva del servidor manda
+  // 14:41, no el máximo con la local escalada de mañana 02:11.
+  const pl = playlist({
+    tracks: [track({
+      fileName: null,
+      lyricsState: 'unknown',
+      lastFailure: {
+        at: Date.parse('2026-12-25T14:11:00-06:00'),
+        reasonCode: YOUTUBE_BOT_CHECK,
+        attempts: 5,
+        nextRetryAt: localRetryAt,
+      },
+    })],
+  });
+  const issues = careIssues(pl, new Set(), now, serverRetryAt);
+  assert.equal(issues[0].blocked, true);
+  assert.equal(issues[0].retryAt, serverRetryAt);
+  assert.equal(careRepairSummary(issues).retryAt, serverRetryAt);
+  // Sin espera efectiva del servidor, la local escalada se
+  // conserva y se lee con fecha, no como hora ya pasada.
+  const localOnly = careIssues(pl, new Set(), now, null);
+  assert.equal(localOnly[0].retryAt, localRetryAt);
+  assert.equal(formatLocalTime(localOnly[0].retryAt, now), '02:11 del 26 dic');
 });

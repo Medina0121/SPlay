@@ -581,8 +581,11 @@ export const careIssues = (
   playlist: ManifestPlaylist,
   presentFiles: Set<string> | null,
   now: number = Date.now(),
-  // Bloqueo de YouTube conocido por otra playlist/historial: es
-  // del servidor de casa, así que también frena descargar o
+  // Espera efectiva ya reconciliada (effectiveBotCheckRetryAt):
+  // sin capabilities es el máximo local de manifiesto/historial;
+  // con circuito del servidor abierto manda su hora, aunque la
+  // espera local escalada de una pista llegue más lejos. Es del
+  // servidor de casa, así que también frena descargar o
   // reemplazar aquí (la letra no depende de YouTube).
   globalRetryAt: number | null = null,
 ): CareIssue[] => {
@@ -614,11 +617,17 @@ export const careIssues = (
     // globalRetryAt=0 es centinela: capabilities confirmó PO token
     // activo y circuito del servidor cerrado, así que la espera
     // local vieja ya no frena un reintento inmediato.
+    // Con espera efectiva vigente manda esa hora en la tarjeta,
+    // igual que en el encabezado y en el mensaje al tocar Reparar:
+    // el máximo con la espera local escalada mostraba p. ej.
+    // 02:11 del día siguiente en la tarjeta mientras el
+    // encabezado decía reintentar desde las 14:41 (2026-12-25).
+    // Sin espera efectiva (null o vencida) manda la propia.
     const retryAt =
       needsYouTube && globalRetryAt === 0
         ? null
         : needsYouTube && globalRetryAt !== null && globalRetryAt > now
-          ? Math.max(ownRetryAt ?? 0, globalRetryAt)
+          ? globalRetryAt
           : ownRetryAt;
     const blocked = retryAt !== null && retryAt > now;
     issues.push({
@@ -1056,11 +1065,51 @@ export type OperationStartDecision =
       message: string;
     };
 
-const retryTimeText = (retryAt: number): string =>
-  new Date(retryAt).toLocaleTimeString('es-MX', {
-    hour: 'numeric',
-    minute: '2-digit',
-  });
+// Hora local en 24 h, siempre igual en detalle, tarjetas,
+// Actividad y mensajes. Sin toLocaleTimeString('es-MX', ...):
+// ese locale es de 12 h (14:41 se lee «2:41 p.m.» en Node) y en
+// Hermes/Android el «p.m.» puede perderse, dejando un «02:11»
+// ambiguo. Los getters locales de Date no convierten a UTC ni
+// dependen del Intl del motor: un instante guardado en epoch o
+// ISO con Z se muestra en la hora del dispositivo. Si no es
+// hoy se agrega la fecha («02:11 del 26 dic»): una espera que
+// cruza medianoche no debe leerse como si ya hubiera pasado.
+const MONTHS_ES = [
+  'ene', 'feb', 'mar', 'abr', 'may', 'jun',
+  'jul', 'ago', 'sep', 'oct', 'nov', 'dic',
+] as const;
+
+const clockText = (date: Date): string =>
+  `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
+
+export const formatLocalTime = (
+  at: number,
+  now: number = Date.now(),
+): string => {
+  const date = new Date(at);
+  const today = new Date(now);
+  const sameDay =
+    date.getFullYear() === today.getFullYear() &&
+    date.getMonth() === today.getMonth() &&
+    date.getDate() === today.getDate();
+  if (sameDay) return clockText(date);
+  const year =
+    date.getFullYear() === today.getFullYear() ? '' : ` de ${date.getFullYear()}`;
+  return `${clockText(date)} del ${date.getDate()} ${MONTHS_ES[date.getMonth()]}${year}`;
+};
+
+// Fecha + hora local 24 h para el historial de Actividad.
+export const formatLocalDateTime = (
+  at: number,
+  now: number = Date.now(),
+): string => {
+  const date = new Date(at);
+  const year =
+    date.getFullYear() === new Date(now).getFullYear()
+      ? ''
+      : ` de ${date.getFullYear()}`;
+  return `${date.getDate()} ${MONTHS_ES[date.getMonth()]}${year}, ${clockText(date)}`;
+};
 
 // Decisión única al tocar Descargar/Reparar, con capabilities
 // recién leídas. Nunca devuelve un rechazo sin motivo visible:
@@ -1116,7 +1165,7 @@ export const operationStartDecision = (input: {
       allowed: false,
       reason: 'bot-check',
       retryAt,
-      message: `YouTube bloqueó temporalmente las descargas del servidor de casa. Se reintenta desde las ${retryTimeText(retryAt)}; insistir antes solo alarga el bloqueo.`,
+      message: `YouTube bloqueó temporalmente las descargas del servidor de casa. Se reintenta desde las ${formatLocalTime(retryAt, input.now)}; insistir antes solo alarga el bloqueo.`,
     };
   }
   return { allowed: true, actions: input.actions, retryAt };

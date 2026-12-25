@@ -12,6 +12,8 @@ import { useOperations } from '../state/OperationsProvider';
 import {
   estimateEtaSec,
   formatEta,
+  formatLocalDateTime,
+  formatLocalTime,
   historyStatusOf,
   humanError,
   isBotCheck,
@@ -21,14 +23,6 @@ import {
 } from '../services/manifestCore';
 import { parseSpotifyKind } from '../services/spoApi';
 import { FocusPressable } from '../components/ui';
-
-const formatWhen = (at: number): string =>
-  new Date(at).toLocaleString('es-MX', {
-    day: 'numeric',
-    month: 'short',
-    hour: 'numeric',
-    minute: '2-digit',
-  });
 
 const HistoryRow = memo(({ item }: { item: HistoryEntry }): React.JSX.Element => {
   // Parcial jamás en verde: algo listo y algo con problema se
@@ -74,7 +68,7 @@ const HistoryRow = memo(({ item }: { item: HistoryEntry }): React.JSX.Element =>
                 ? 'Cancelada; lo guardado se conserva.'
                 : humanError(item.errorCode)}
           {' · '}
-          {formatWhen(item.finishedAt)}
+          {formatLocalDateTime(item.finishedAt)}
         </Text>
       </View>
     </View>
@@ -221,10 +215,7 @@ export const ActivityScreen = (): React.JSX.Element => {
           <Text style={styles.waitText} accessibilityLiveRegion="polite">
             YouTube bloqueó temporalmente las descargas del servidor de casa;
             no es un problema de la playlist. Se reintenta desde las{' '}
-            {new Date(botRetryAt).toLocaleTimeString('es-MX', {
-              hour: 'numeric',
-              minute: '2-digit',
-            })}
+            {formatLocalTime(botRetryAt)}
             : insistir antes solo alarga el bloqueo.
           </Text>
         ) : null}

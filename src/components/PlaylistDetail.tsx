@@ -15,18 +15,13 @@ import { useOperations, type LinkProposal } from '../state/OperationsProvider';
 import {
   careRepairSummary,
   findPlaylist,
+  formatLocalTime,
   isRetryBlocked,
   type CareIssue,
   type ManifestPlaylist,
   type RepairActionType,
 } from '../services/manifestCore';
 import { Cover, FocusPressable } from './ui';
-
-const formatTime = (at: number): string =>
-  new Date(at).toLocaleTimeString('es-MX', {
-    hour: 'numeric',
-    minute: '2-digit',
-  });
 
 const formatDate = (at: number | null): string => {
   if (!at) return 'sin revisión todavía';
@@ -37,11 +32,13 @@ const formatDate = (at: number | null): string => {
     date.getMonth() === today.getMonth() &&
     date.getDate() === today.getDate();
   if (sameDay) return 'hoy';
-  return date.toLocaleDateString('es-MX', {
-    day: 'numeric',
-    month: 'short',
-    year: date.getFullYear() === today.getFullYear() ? undefined : 'numeric',
-  });
+  const months = [
+    'ene', 'feb', 'mar', 'abr', 'may', 'jun',
+    'jul', 'ago', 'sep', 'oct', 'nov', 'dic',
+  ];
+  const year =
+    date.getFullYear() === today.getFullYear() ? '' : ` de ${date.getFullYear()}`;
+  return `${date.getDate()} ${months[date.getMonth()]}${year}`;
 };
 
 // Mosaico 2x2 con portadas reales; si faltan, bloques de cartel.
@@ -209,7 +206,7 @@ export const PlaylistDetail = ({
           {botRetryAt !== null ? (
             <Text style={styles.careBadge}>
               Descargas en pausa: YouTube bloqueó temporalmente el servidor
-              de casa. Se reintenta desde las {formatTime(botRetryAt)}.
+              de casa. Se reintenta desde las {formatLocalTime(botRetryAt)}.
             </Text>
           ) : null}
           {ops.active ? (
@@ -255,7 +252,7 @@ export const PlaylistDetail = ({
             disabled={activeHere || ops.starting || botRetryAt !== null}
             accessibilityLabel={
               botRetryAt !== null
-                ? `Buscar nuevas en pausa hasta las ${formatTime(botRetryAt)} por bloqueo temporal de YouTube`
+                ? `Buscar nuevas en pausa hasta las ${formatLocalTime(botRetryAt)} por bloqueo temporal de YouTube`
                 : 'Buscar canciones nuevas en el origen'
             }
           >
@@ -446,7 +443,7 @@ export const PlaylistDetail = ({
                 <Text style={styles.waitText} accessibilityLiveRegion="polite">
                   YouTube bloqueó temporalmente las descargas del servidor de
                   casa; no es un problema de la playlist. Esas reparaciones
-                  se habilitan a las {formatTime(repair.retryAt)}: insistir
+                  se habilitan a las {formatLocalTime(repair.retryAt)}: insistir
                   antes solo alarga el bloqueo. Revisar y buscar letra sí se
                   puede.
                 </Text>
@@ -475,7 +472,7 @@ export const PlaylistDetail = ({
                       disabled={activeHere || ops.starting || repair.enabled.length === 0}
                       accessibilityLabel={
                         repair.enabled.length === 0 && repair.retryAt !== null
-                          ? `Reparar todo en espera hasta las ${formatTime(repair.retryAt)} por bloqueo temporal de YouTube`
+                          ? `Reparar todo en espera hasta las ${formatLocalTime(repair.retryAt)} por bloqueo temporal de YouTube`
                           : `Reparar ${repair.enabled.length} de ${repairActions.length} pendientes`
                       }
                     >
@@ -626,7 +623,7 @@ export const PlaylistDetail = ({
                     </FocusPressable>
                     {downloadBlocked && botRetryAt !== null ? (
                       <Text style={styles.waitText}>
-                        Descarga en pausa hasta las {formatTime(botRetryAt)} por
+                        Descarga en pausa hasta las {formatLocalTime(botRetryAt)} por
                         el bloqueo temporal de YouTube.
                       </Text>
                     ) : null}
@@ -688,7 +685,7 @@ const CareRow = memo(
         <Text style={styles.help}>{issue.detail}</Text>
         {issue.blocked && issue.retryAt !== null ? (
           <Text style={styles.waitText}>
-            En espera hasta las {formatTime(issue.retryAt)}.
+            En espera hasta las {formatLocalTime(issue.retryAt)}.
           </Text>
         ) : null}
       </View>
@@ -702,7 +699,7 @@ const CareRow = memo(
           disabled={disabled || issue.blocked}
           accessibilityLabel={
             issue.blocked && issue.retryAt !== null
-              ? `${issue.title} en espera hasta las ${formatTime(issue.retryAt)} por bloqueo temporal de YouTube`
+              ? `${issue.title} en espera hasta las ${formatLocalTime(issue.retryAt)} por bloqueo temporal de YouTube`
               : `Reparar ${issue.title}: ${issue.detail}`
           }
         >
