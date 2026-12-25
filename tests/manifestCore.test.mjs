@@ -14,6 +14,7 @@ import {
   botCheckBackoffMs,
   botCheckRetryAt,
   effectiveBotCheckRetryAt,
+  operationStartDecision,
   historyStatusOf,
   operationOutcomeStatus,
   operationReasonCodeOf,
@@ -327,7 +328,47 @@ test('PO token activo levanta espera local; circuito servidor manda', () => {
   const pl = playlist({ tracks: [track({ fileName: null, lastFailure: failureRecord(null, YOUTUBE_BOT_CHECK, 0) })] });
   const issues = careIssues(pl, new Set(), 1000, 0);
   assert.equal(issues[0].blocked, false);
-  assert.match(issues[0].detail, /PO token activo/);
+  assert.match(issues[0].detail, /ya acepta reintentar/);
+});
+
+test('arranque: capabilities frescas reconcilian espera vieja y nunca callan', () => {
+  const now = 1_000_000;
+  const local = now + 3 * 60 * 60_000;
+  const actions = [{ songId: '1', type: 'download-missing' }];
+  // Reinicio del servidor: circuito cerrado manda sobre la espera
+  // local escalada, con o sin PO token.
+  assert.equal(effectiveBotCheckRetryAt(local, { youtubeBotCheckCircuitOpen: false, youtubeBotCheckRetryAfterSec: 0 }, now), 0);
+  const retry = operationStartDecision({
+    kind: 'repair', actions, mode: 'v2', localRetryAt: local, now,
+    caps: { youtubePoTokenAvailable: true, youtubeBotCheckCircuitOpen: false, youtubeBotCheckRetryAfterSec: 0 },
+  });
+  assert.equal(retry.allowed, true);
+  assert.deepEqual(retry.actions, actions);
+  // Circuito abierto: manda la hora del servidor, no la local vieja.
+  const serverRetryAt = now + 30 * 60_000;
+  const blocked = operationStartDecision({
+    kind: 'repair', actions, mode: 'v2', localRetryAt: local, now,
+    caps: { youtubePoTokenAvailable: true, youtubeBotCheckCircuitOpen: true, youtubeBotCheckRetryAfterSec: 1800, youtubeBotCheckRetryAt: new Date(serverRetryAt).toISOString() },
+  });
+  assert.equal(blocked.allowed, false);
+  assert.equal(blocked.reason, 'bot-check');
+  assert.equal(blocked.retryAt, serverRetryAt);
+  assert.match(blocked.message, /Se reintenta desde las/);
+  // Sin conexión no se disfraza de espera por bot-check.
+  const offline = operationStartDecision({
+    kind: 'repair', actions, mode: 'offline', caps: null, localRetryAt: local, now,
+  });
+  assert.equal(offline.allowed, false);
+  assert.equal(offline.reason, 'offline');
+  assert.match(offline.message, /Sin conexión/);
+  assert.doesNotMatch(offline.message, /YouTube bloqueó/);
+  // En reparación mixta solo viaja la letra durante el bloqueo.
+  const mixed = operationStartDecision({
+    kind: 'repair', mode: 'v2', localRetryAt: local, now, caps: null,
+    actions: [...actions, { songId: '2', type: 'lyrics' }],
+  });
+  assert.equal(mixed.allowed, true);
+  assert.deepEqual(mixed.actions, [{ songId: '2', type: 'lyrics' }]);
 });
 
 test('historial: parcial no es éxito total, ni el ya guardado', () => {

@@ -212,6 +212,17 @@ export const PlaylistDetail = ({
               de casa. Se reintenta desde las {formatTime(botRetryAt)}.
             </Text>
           ) : null}
+          {ops.active ? (
+            <Text style={styles.careBadge} accessibilityLiveRegion="polite">
+              Operación en curso: {ops.active.playlistName}. Se sigue o se
+              cancela desde Actividad.
+            </Text>
+          ) : null}
+          {ops.message ? (
+            <View style={styles.messageBox} accessibilityLiveRegion="polite">
+              <Text style={styles.messageText}>{ops.message}</Text>
+            </View>
+          ) : null}
         </View>
       </View>
 
@@ -238,10 +249,10 @@ export const PlaylistDetail = ({
           <FocusPressable
             style={[
               styles.secondaryBtn,
-              (activeHere || botRetryAt !== null) && styles.btnDisabled,
+              (activeHere || ops.starting || botRetryAt !== null) && styles.btnDisabled,
             ]}
             onPress={() => ops.refreshPlaylist(playlist.localId)}
-            disabled={activeHere || botRetryAt !== null}
+            disabled={activeHere || ops.starting || botRetryAt !== null}
             accessibilityLabel={
               botRetryAt !== null
                 ? `Buscar nuevas en pausa hasta las ${formatTime(botRetryAt)} por bloqueo temporal de YouTube`
@@ -250,7 +261,7 @@ export const PlaylistDetail = ({
           >
             <Ionicons name="refresh" size={20} color={colors.accent} />
             <Text style={styles.secondaryBtnText}>
-              {activeHere ? 'Buscando…' : 'Buscar nuevas'}
+              {ops.starting ? 'Comprobando…' : activeHere ? 'Buscando…' : 'Buscar nuevas'}
             </Text>
           </FocusPressable>
         ) : null}
@@ -443,9 +454,9 @@ export const PlaylistDetail = ({
               {playlist?.linked ? (
                 <View style={styles.actions}>
                   <FocusPressable
-                    style={[styles.secondaryBtn, activeHere && styles.btnDisabled]}
+                    style={[styles.secondaryBtn, (activeHere || ops.starting) && styles.btnDisabled]}
                     onPress={() => ops.checkPlaylist(playlist.localId)}
-                    disabled={activeHere}
+                    disabled={activeHere || ops.starting}
                     accessibilityLabel="Revisar la playlist contra el origen sin descargar"
                   >
                     <Ionicons name="search" size={18} color={colors.cyan} />
@@ -455,13 +466,13 @@ export const PlaylistDetail = ({
                     <FocusPressable
                       style={[
                         styles.primaryBtn,
-                        (activeHere || repair.enabled.length === 0) &&
+                        (activeHere || ops.starting || repair.enabled.length === 0) &&
                           styles.btnDisabled,
                       ]}
                       onPress={() =>
                         ops.repairPlaylist(playlist.localId, repair.enabled)
                       }
-                      disabled={activeHere || repair.enabled.length === 0}
+                      disabled={activeHere || ops.starting || repair.enabled.length === 0}
                       accessibilityLabel={
                         repair.enabled.length === 0 && repair.retryAt !== null
                           ? `Reparar todo en espera hasta las ${formatTime(repair.retryAt)} por bloqueo temporal de YouTube`
@@ -469,9 +480,11 @@ export const PlaylistDetail = ({
                       }
                     >
                       <Text style={styles.primaryBtnText}>
-                        {repair.blockedCount > 0 && repair.enabled.length > 0
-                          ? `Reparar todo (${repair.enabled.length} de ${repairActions.length})`
-                          : `Reparar todo (${repairActions.length})`}
+                        {ops.starting
+                          ? 'Comprobando…'
+                          : repair.blockedCount > 0 && repair.enabled.length > 0
+                            ? `Reparar todo (${repair.enabled.length} de ${repairActions.length})`
+                            : `Reparar todo (${repairActions.length})`}
                       </Text>
                     </FocusPressable>
                   ) : null}
@@ -494,7 +507,7 @@ export const PlaylistDetail = ({
         renderItem={({ item }) => (
           <CareRow
             issue={item}
-            disabled={activeHere}
+            disabled={activeHere || ops.starting}
             onAction={
               item.action && playlist
                 ? () => trackAction(item.songId, item.action as RepairActionType)
@@ -816,6 +829,15 @@ const styles = StyleSheet.create({
   tabText: { color: colors.muted, fontWeight: '800', fontSize: sizes.bodyFont },
   tabTextSelected: { color: colors.text },
   careHead: { gap: spacing.xs, marginBottom: spacing.sm },
+  messageBox: {
+    backgroundColor: colors.surfaceHigh,
+    borderColor: colors.warn,
+    borderWidth: 1,
+    borderRadius: 12,
+    padding: spacing.md,
+    marginTop: spacing.sm,
+  },
+  messageText: { color: colors.text, fontSize: sizes.bodyFont, fontWeight: '700' },
   waitText: { color: colors.warn, fontSize: sizes.smallFont, lineHeight: isTV ? 22 : 18 },
   careRow: {
     flexDirection: 'row',

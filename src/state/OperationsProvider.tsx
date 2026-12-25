@@ -35,6 +35,7 @@ import {
   matchLocalToRemote,
   operationOutcomeStatus,
   operationReasonCodeOf,
+  operationStartDecision,
   sanitizeFolderName,
   serverModeForProbe,
   upsertPlaylist,
@@ -103,6 +104,7 @@ type OperationsState = {
   capabilities: Capabilities | null;
   refreshCapabilities: () => Promise<{ mode: ServerMode; caps: Capabilities | null }>;
   active: ActiveOperation | null;
+  starting: boolean;
   history: HistoryEntry[];
   message: string | null;
   clearMessage: () => void;
@@ -160,6 +162,8 @@ export const OperationsProvider = ({
   const [serverMode, setServerMode] = useState<ServerMode>('unknown');
   const [capabilities, setCapabilities] = useState<Capabilities | null>(null);
   const [active, setActive] = useState<ActiveOperation | null>(null);
+  const [starting, setStarting] = useState(false);
+  const startingRef = useRef(false);
   const [history, setHistory] = useState<HistoryEntry[]>([]);
   const [message, setMessage] = useState<string | null>(null);
   const activeRef = useRef<ActiveOperation | null>(null);
@@ -583,6 +587,7 @@ export const OperationsProvider = ({
       });
       setActiveBoth(null);
       finishingRef.current = null;
+      refreshCapabilities().catch(() => undefined);
       if (status === 'done') {
         setMessage(
           op.kind === 'check'
@@ -625,7 +630,7 @@ export const OperationsProvider = ({
         });
       }
     },
-    [applyJobToManifest, patchActive, pushHistory, setActiveBoth],
+    [applyJobToManifest, patchActive, pushHistory, refreshCapabilities, setActiveBoth],
   );
 
   const watchJob = useCallback(
@@ -714,7 +719,7 @@ export const OperationsProvider = ({
     [finishOperation, patchActive],
   );
 
-  const runOperation = useCallback(
+  const runOperationInner = useCallback(
     async (input: {
       kind: OperationKind;
       url: string;
@@ -723,61 +728,108 @@ export const OperationsProvider = ({
       actions: { songId: string; type: RepairActionType }[];
     }): Promise<void> => {
       const current = appRef.current;
-      if (activeRef.current) {
-        setMessage('Ya hay una operación en curso. Se espera a que termine o se cancela desde Actividad.');
-        return;
+      const existing = activeRef.current;
+      if (existing) {
+        // Una operación vieja no puede bloquear en silencio para
+        // siempre: se reconcilia contra el servidor al tocar.
+        const staleWithoutJob =
+          !existing.jobId && Date.now() - existing.updatedAt > 15_000;
+        if (staleWithoutJob) {
+          cleanupRef.current?.();
+          cleanupRef.current = null;
+          pushHistory({
+            clientOperationId: existing.clientOperationId,
+            kind: existing.kind,
+            playlistName: existing.playlistName,
+            finishedAt: Date.now(),
+            status: 'failed',
+            total: existing.total,
+            completed: existing.completed,
+            failed: existing.failed,
+            errorCode: 'offline',
+          });
+          setActiveBoth(null);
+        } else if (existing.jobId && current.baseUrl) {
+          try {
+            const job = await getJob(
+              current.baseUrl,
+              existing.jobId,
+              current.settings.accessCode,
+            );
+            if (TERMINAL.has(job.status)) {
+              cleanupRef.current?.();
+              cleanupRef.current = null;
+              await finishOperation(existing, job);
+            } else {
+              setMessage(
+                `Ya hay una operación en curso: ${existing.playlistName}. Se espera a que termine o se cancela desde Actividad.`,
+              );
+              return;
+            }
+          } catch (err) {
+            const status =
+              err && typeof err === 'object' && 'status' in err
+                ? Number((err as { status: unknown }).status) || null
+                : null;
+            if (status !== 404) {
+              setMessage(
+                `Ya hay una operación en curso: ${existing.playlistName}, y no se pudo comprobar su estado en el servidor. Se revisa desde Actividad antes de lanzar otra.`,
+              );
+              return;
+            }
+            cleanupRef.current?.();
+            cleanupRef.current = null;
+            pushHistory({
+              clientOperationId: existing.clientOperationId,
+              kind: existing.kind,
+              playlistName: existing.playlistName,
+              finishedAt: Date.now(),
+              status: 'failed',
+              total: existing.total,
+              completed: existing.completed,
+              failed: existing.failed,
+              errorCode: 'not-found',
+            });
+            setActiveBoth(null);
+          }
+        } else {
+          setMessage(
+            `Ya hay una operación en curso: ${existing.playlistName}. Se espera a que termine o se cancela desde Actividad.`,
+          );
+          return;
+        }
       }
       if (!current.baseUrl) {
         setMessage('Este dispositivo aún no está emparejado. La invitación se pega en Ajustes, Descargas.');
         return;
       }
-      // Bot-check vigente: no se lanza ninguna descarga nueva
-      // (insistir alarga el bloqueo). Revisar y buscar letra no
-      // dependen de YouTube y siguen disponibles; en una
-      // reparación mixta solo viajan las acciones de letra.
-      let actions = input.actions;
-      // Capabilities frescas antes de respetar la espera local:
-      // si el servidor ya tiene PO token activo y su circuito
-      // está cerrado, se reintenta ya sin esperar la hora vieja.
+      // Capabilities frescas al tocar: el circuito actual del
+      // servidor manda sobre la espera local guardada (reinicio,
+      // circuito vencido o PO token recién activo).
       const fresh = await refreshCapabilities();
-      const retryAt = effectiveBotCheckRetryAt(
-        botCheckRetryAt(current.manifest, historyRef.current, Date.now()),
-        fresh.caps,
-        Date.now(),
-      );
-      if (retryAt !== null && input.kind !== 'check') {
-        const waitText = `YouTube bloqueó temporalmente las descargas del servidor de casa. Se reintenta desde las ${new Date(retryAt).toLocaleTimeString('es-MX', { hour: 'numeric', minute: '2-digit' })}; insistir antes solo alarga el bloqueo.`;
-        if (input.kind === 'repair') {
-          actions = actions.filter((action) => action.type === 'lyrics');
-          if (actions.length === 0) {
-            setMessage(waitText);
-            return;
-          }
-        } else {
-          setMessage(waitText);
-          return;
-        }
+      const decision = operationStartDecision({
+        kind: input.kind,
+        actions: input.actions,
+        mode: fresh.mode,
+        caps: fresh.caps,
+        localRetryAt: botCheckRetryAt(
+          current.manifest,
+          historyRef.current,
+          Date.now(),
+        ),
+        now: Date.now(),
+      });
+      if (!decision.allowed) {
+        setMessage(decision.message);
+        return;
       }
+      const actions = decision.actions;
       setMessage(null);
       const useV2 =
         fresh.mode === 'v2' &&
         (fresh.caps === null || fresh.caps.operations.includes(input.kind));
       if (!useV2 && input.kind !== 'download') {
-        setMessage(
-          fresh.mode === 'unauthorized'
-            ? 'Falta el código de acceso o no es correcto. Se escribe en Ajustes, Descargas, y se reintenta.'
-            : fresh.mode === 'legacy'
-              ? 'El servidor de casa aún no admite revisión de playlists. La descarga clásica sigue disponible desde Actividad.'
-              : 'Sin conexión con el servicio de descargas. Se revisa la conexión y se reintenta.',
-        );
-        return;
-      }
-      if (fresh.mode === 'unauthorized' || fresh.mode === 'offline') {
-        setMessage(
-          fresh.mode === 'unauthorized'
-            ? 'Falta el código de acceso o no es correcto. Se escribe en Ajustes, Descargas, y se reintenta.'
-            : 'Sin conexión con el servicio de descargas. Se revisa la conexión y se reintenta.',
-        );
+        setMessage('El servidor de casa aún no admite esta operación. Se actualiza el servidor y se reintenta.');
         return;
       }
       const now = Date.now();
@@ -848,7 +900,28 @@ export const OperationsProvider = ({
         refreshCapabilities().catch(() => undefined);
       }
     },
-    [presentFilesFor, pushHistory, refreshCapabilities, setActiveBoth, watchJob],
+    [finishOperation, presentFilesFor, pushHistory, refreshCapabilities, setActiveBoth, watchJob],
+  );
+
+  const runOperation = useCallback(
+    async (input: Parameters<typeof runOperationInner>[0]): Promise<void> => {
+      if (startingRef.current) {
+        setMessage('Ya se está comprobando el servidor de casa para la operación anterior.');
+        return;
+      }
+      startingRef.current = true;
+      setStarting(true);
+      setMessage('Comprobando el servidor de casa…');
+      try {
+        await runOperationInner(input);
+      } catch {
+        setMessage('No se pudo iniciar la operación. Se revisa la conexión y se reintenta.');
+      } finally {
+        startingRef.current = false;
+        setStarting(false);
+      }
+    },
+    [runOperationInner],
   );
 
   const startDownload = useCallback(
@@ -1275,6 +1348,7 @@ export const OperationsProvider = ({
       capabilities,
       refreshCapabilities,
       active,
+      starting,
       history,
       message,
       clearMessage: () => setMessage(null),
@@ -1294,6 +1368,7 @@ export const OperationsProvider = ({
       capabilities,
       refreshCapabilities,
       active,
+      starting,
       history,
       message,
       startDownload,

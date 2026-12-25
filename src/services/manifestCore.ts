@@ -628,7 +628,7 @@ export const careIssues = (
       detail: failure && !(needsYouTube && globalRetryAt === 0 && isBotCheck(failure.reasonCode))
         ? `${detail} ${failureDetail(failure.reasonCode)}`
         : failure && needsYouTube && globalRetryAt === 0 && isBotCheck(failure.reasonCode)
-          ? `${detail} El servidor de casa ya tiene PO token activo; se puede reintentar ahora.`
+          ? `${detail} El servidor de casa ya acepta reintentar ahora.`
         : blocked
           ? `${detail} ${failureDetail(YOUTUBE_BOT_CHECK)}`
           : detail,
@@ -1014,27 +1014,112 @@ export const botCheckRetryAt = (
 // Espera efectiva: local, salvo que capabilities pruebe PO token
 // activo + circuito servidor cerrado (0 = reintentar ya). Si el
 // servidor sigue con circuito abierto, manda su retryAt.
+export type BotCheckCapabilities = {
+  youtubePoTokenAvailable?: boolean;
+  youtubeBotCheckCircuitOpen?: boolean | null;
+  youtubeBotCheckRetryAfterSec?: number | null;
+  youtubeBotCheckRetryAt?: string | null;
+};
+
+// Capabilities frescas mandan sobre la espera guardada: tras un
+// reinicio del servidor su circuito en memoria nace cerrado y la
+// espera local escalada ya no describe al servidor. Si el circuito
+// sigue abierto, manda su hora, no el máximo con la espera vieja.
 export const effectiveBotCheckRetryAt = (
   localRetryAt: number | null,
-  caps: {
-    youtubePoTokenAvailable?: boolean;
-    youtubeBotCheckCircuitOpen?: boolean | null;
-    youtubeBotCheckRetryAfterSec?: number | null;
-    youtubeBotCheckRetryAt?: string | null;
-  } | null,
+  caps: BotCheckCapabilities | null,
   now: number,
 ): number | null => {
-  if (!caps?.youtubePoTokenAvailable || caps.youtubeBotCheckCircuitOpen === null || caps.youtubeBotCheckCircuitOpen === undefined) {
-    return localRetryAt;
+  if (caps?.youtubeBotCheckCircuitOpen === false && (caps.youtubeBotCheckRetryAfterSec ?? 0) <= 0) {
+    return 0;
   }
-  if (!caps.youtubeBotCheckCircuitOpen && (caps.youtubeBotCheckRetryAfterSec ?? 0) <= 0) {
-    return localRetryAt !== null && localRetryAt > now ? 0 : localRetryAt;
+  if (caps?.youtubeBotCheckCircuitOpen === true) {
+    const parsed = caps.youtubeBotCheckRetryAt ? Date.parse(caps.youtubeBotCheckRetryAt) : Number.NaN;
+    const serverRetryAt = Number.isFinite(parsed) && parsed > now
+      ? parsed
+      : now + Math.max(1, caps.youtubeBotCheckRetryAfterSec ?? 0) * 1000;
+    return serverRetryAt > now ? serverRetryAt : now + 30 * 60_000;
   }
-  const serverRetryAt = caps.youtubeBotCheckRetryAt
-    ? Date.parse(caps.youtubeBotCheckRetryAt)
-    : now + Math.max(0, caps.youtubeBotCheckRetryAfterSec ?? 0) * 1000;
-  if (!Number.isFinite(serverRetryAt) || serverRetryAt <= now) return localRetryAt;
-  return Math.max(localRetryAt ?? 0, serverRetryAt);
+  return localRetryAt !== null && localRetryAt > now ? localRetryAt : null;
+};
+
+export type OperationStartDecision =
+  | {
+      allowed: true;
+      actions: { songId: string; type: RepairActionType }[];
+      retryAt: number | null;
+    }
+  | {
+      allowed: false;
+      reason: 'bot-check' | 'offline' | 'unauthorized' | 'legacy' | 'unpaired';
+      retryAt: number | null;
+      message: string;
+    };
+
+const retryTimeText = (retryAt: number): string =>
+  new Date(retryAt).toLocaleTimeString('es-MX', {
+    hour: 'numeric',
+    minute: '2-digit',
+  });
+
+// Decisión única al tocar Descargar/Reparar, con capabilities
+// recién leídas. Nunca devuelve un rechazo sin motivo visible:
+// conexión/código/servidor viejo se nombran como lo que son, no
+// como espera por bot-check, y la espera lleva su hora exacta.
+export const operationStartDecision = (input: {
+  kind: OperationKind;
+  actions: { songId: string; type: RepairActionType }[];
+  mode: 'unknown' | 'v2' | 'legacy' | 'unauthorized' | 'offline' | 'unpaired';
+  caps: BotCheckCapabilities | null;
+  localRetryAt: number | null;
+  now: number;
+}): OperationStartDecision => {
+  if (input.mode === 'unpaired') {
+    return {
+      allowed: false,
+      reason: 'unpaired',
+      retryAt: null,
+      message: 'Este dispositivo aún no está emparejado. La invitación se pega en Ajustes, Descargas.',
+    };
+  }
+  if (input.mode === 'unauthorized') {
+    return {
+      allowed: false,
+      reason: 'unauthorized',
+      retryAt: null,
+      message: 'Falta el código de acceso o no es correcto. Se escribe en Ajustes, Descargas, y se reintenta.',
+    };
+  }
+  if (input.mode === 'offline' || input.mode === 'unknown') {
+    return {
+      allowed: false,
+      reason: 'offline',
+      retryAt: null,
+      message: 'Sin conexión con el servicio de descargas. Se revisa la conexión y se reintenta.',
+    };
+  }
+  if (input.mode === 'legacy' && input.kind !== 'download') {
+    return {
+      allowed: false,
+      reason: 'legacy',
+      retryAt: null,
+      message: 'El servidor de casa aún no admite revisión de playlists. La descarga clásica sigue disponible desde Actividad.',
+    };
+  }
+  const retryAt = effectiveBotCheckRetryAt(input.localRetryAt, input.caps, input.now);
+  if (retryAt !== null && retryAt > input.now && input.kind !== 'check') {
+    if (input.kind === 'repair') {
+      const lyrics = input.actions.filter((action) => action.type === 'lyrics');
+      if (lyrics.length > 0) return { allowed: true, actions: lyrics, retryAt };
+    }
+    return {
+      allowed: false,
+      reason: 'bot-check',
+      retryAt,
+      message: `YouTube bloqueó temporalmente las descargas del servidor de casa. Se reintenta desde las ${retryTimeText(retryAt)}; insistir antes solo alarga el bloqueo.`,
+    };
+  }
+  return { allowed: true, actions: input.actions, retryAt };
 };
 
 export const phaseLabel = (phase: OperationPhase): string => {
