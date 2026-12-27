@@ -41,6 +41,7 @@ import {
 import { parseLrc } from './lrc';
 import {
   buildOperationBody,
+  normalizeErrorCode,
   sanitizeEgresses,
   serverLyricsStateToLocal,
   trackFilesOf,
@@ -77,15 +78,23 @@ export class SpoApiError extends Error {
 }
 
 // Traduce un fallo HTTP/red a errorCode estable para la UI y el
-// historial. El mensaje técnico del servidor no se muestra.
+// historial. El mensaje técnico del servidor no se muestra. El
+// código del servidor viene en MAYÚSCULAS (INVALID_URL,
+// PLAYLIST_NOT_FOUND…) y se normaliza: devolverlo tal cual hacía
+// que la UI no lo reconociera y pintara «sin conexión» ante un
+// 400 con el servidor en verde. 'offline' solo sin respuesta.
 export const errorCodeOf = (err: unknown): string => {
   if (err instanceof SpoApiError) {
-    if (err.errorCode) return err.errorCode;
+    if (err.errorCode) return normalizeErrorCode(err.errorCode);
     if (err.status === 401 || err.status === 403) return 'unauthorized';
     if (err.status === 429) return 'rate-limited';
     if (err.status === 400) return 'invalid-url';
     if (err.status === 404) return 'not-found';
+    if (err.status === 409) return 'job-state';
+    if (err.status === 413) return 'too-large';
+    if (err.status >= 500) return 'server-error';
     if (err.status === 0) return 'offline';
+    if (err.status > 0) return 'server-error';
   }
   return 'unknown';
 };

@@ -23,6 +23,7 @@ import {
   type Manifest,
   type ManifestPlaylist,
 } from './manifestCore';
+import { mapBounded } from './sharedLibraryCore';
 
 const AUDIO_EXTS = ['.opus', '.mp3', '.m4a', '.ogg', '.flac', '.wav'];
 export const DOWNLOADS_COLLECTION = 'Descargas';
@@ -127,14 +128,19 @@ const scanSafFolder = async (
     ),
   );
 
-  for (const sub of subdirs) {
-    if (sub.name.toLowerCase() === 'logs') continue;
+  // Subcarpetas en paralelo acotado: en serie, cada playlist
+  // esperaba el listado SAF de la anterior y el arranque tardaba
+  // casi un minuto con la biblioteca real.
+  const visible = subdirs.filter((sub) => sub.name.toLowerCase() !== 'logs');
+  const perSubdir = await mapBounded(visible, 4, async (sub) => {
     try {
-      tracks.push(...(await scanSafFolder(sub.uri, sub.name, depth + 1)));
+      return await scanSafFolder(sub.uri, sub.name, depth + 1);
     } catch {
       // Entrada que no era carpeta (o sin permiso): se ignora.
+      return [] as RawTrack[];
     }
-  }
+  });
+  for (const list of perSubdir) tracks.push(...list);
   return tracks;
 };
 

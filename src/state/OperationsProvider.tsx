@@ -30,6 +30,7 @@ import {
   findPlaylist,
   findPlaylistByFolder,
   findPlaylistBySource,
+  humanError,
   knownTracksPayload,
   localSongId,
   jobIsTerminal,
@@ -90,7 +91,8 @@ export type ServerMode =
   | 'legacy'
   | 'unauthorized'
   | 'offline'
-  | 'unpaired';
+  | 'unpaired'
+  | 'error';
 
 export type LinkProposal = {
   collectionName: string;
@@ -705,7 +707,7 @@ export const OperationsProvider = ({
               ? 'YouTube está limitando esta salida y la operación no se completó. No es un problema de la playlist; desde Cuidado se pide de nuevo y espera su ventana.'
               : botBlocked
                   ? 'YouTube bloqueó temporalmente las descargas del servidor de casa. No es un problema de la playlist; se espera y se reintenta más tarde desde Cuidado.'
-                  : 'La operación no se completó. El detalle quedó en Actividad.',
+                  : humanError(errorCode),
         );
         finishDownloadNotification({
           ok: false,
@@ -908,7 +910,7 @@ export const OperationsProvider = ({
             total: existing.total,
             completed: existing.completed,
             failed: existing.failed,
-            errorCode: 'offline',
+            errorCode: 'interrupted',
           });
           setActiveBoth(null);
         } else if (existing.jobId && current.baseUrl) {
@@ -1106,19 +1108,10 @@ export const OperationsProvider = ({
         });
         setActiveBoth(null);
         clearDownloadNotification();
-        setMessage(
-          errorCode === 'unauthorized'
-            ? 'El código de acceso no es correcto. Se revisa en Ajustes, Descargas.'
-            : isEgressLimited(errorCode)
-              ? 'YouTube está limitando esta salida. No es un problema de la playlist; la operación se pide de nuevo y espera su ventana.'
-              : isYouTubeLimited(errorCode)
-                  ? 'YouTube bloqueó temporalmente las descargas del servidor de casa. No es un problema de la playlist; se espera y se reintenta más tarde.'
-                  : errorCode === 'rate-limited'
-                ? 'Se alcanzó el límite de descargas por ahora. Se reintenta en un rato.'
-                : errorCode === 'invalid-url'
-                  ? 'Ese link no es válido. Se pega un link de playlist, álbum o canción de Spotify.'
-                  : 'Sin conexión con el servicio de descargas. Se revisa la conexión y se reintenta.',
-        );
+        // Un solo traductor para todos los códigos: el 400 del
+        // preflight (link malo, playlist inexistente…) se nombra
+        // como lo que es y nunca como falta de conexión.
+        setMessage(humanError(errorCode));
         refreshCapabilities().catch(() => undefined);
       }
     },
@@ -1136,8 +1129,8 @@ export const OperationsProvider = ({
       setMessage('Comprobando el servidor de casa…');
       try {
         await runOperationInner(input);
-      } catch {
-        setMessage('No se pudo iniciar la operación. Se revisa la conexión y se reintenta.');
+      } catch (err) {
+        setMessage(humanError(errorCodeOf(err)));
       } finally {
         startingRef.current = false;
         setStarting(false);
@@ -1304,7 +1297,9 @@ export const OperationsProvider = ({
             ? 'Falta el código de acceso o no es correcto. Se escribe en Ajustes, Descargas, y se reintenta.'
             : fresh.mode === 'legacy'
               ? 'El servidor de casa aún no admite revisión, así que vincular sin descargar todo no es posible todavía. La descarga clásica a la misma carpeta sigue disponible y no sobrescribe.'
-              : 'Sin conexión con el servicio de descargas. Se revisa la conexión y se reintenta.',
+              : fresh.mode === 'error'
+                ? 'El servidor de casa respondió con un error. Se espera un rato y se reintenta.'
+                : 'Sin conexión con el servicio de descargas. Se revisa la conexión y se reintenta.',
         );
         return null;
       }
@@ -1334,7 +1329,11 @@ export const OperationsProvider = ({
           await new Promise((resolve) => setTimeout(resolve, 2000));
         }
         if (!job || (jobIsTerminal(job) && job.status !== 'done')) {
-          setMessage('No se pudo leer la playlist de origen. Se revisa el link y se reintenta.');
+          setMessage(
+            job?.errorCode
+              ? humanError(job.errorCode)
+              : 'No se pudo leer la playlist de origen. Se revisa el link y se reintenta.',
+          );
           return null;
         }
         if (!jobIsTerminal(job)) {
@@ -1388,11 +1387,7 @@ export const OperationsProvider = ({
           localOnlyFiles: result.unmatchedLocal.map((f) => f.fileName),
         };
       } catch (err) {
-        setMessage(
-          errorCodeOf(err) === 'unauthorized'
-            ? 'El código de acceso no es correcto. Se revisa en Ajustes, Descargas.'
-            : 'Sin conexión con el servicio de descargas. Se revisa la conexión y se reintenta.',
-        );
+        setMessage(humanError(errorCodeOf(err)));
         return null;
       }
     },
@@ -1576,7 +1571,7 @@ export const OperationsProvider = ({
               total: savedOp.total,
               completed: savedOp.completed,
               failed: savedOp.failed,
-              errorCode: 'offline',
+              errorCode: 'interrupted',
               jobId: null,
               nextAttemptAt: savedOp.nextAttemptAt,
               egressId: savedOp.egressId,

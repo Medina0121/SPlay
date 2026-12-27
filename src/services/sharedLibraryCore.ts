@@ -29,6 +29,32 @@ export type SharedDirEntry = {
   size: number;
 };
 
+// Mapa asíncrono con concurrencia acotada y orden preservado.
+// Listar carpetas SAF una por una era gran parte del arranque de
+// casi un minuto; en paralelo sin límite, el proveedor de
+// documentos se satura. Cuatro a la vez es el punto seguro.
+export const mapBounded = async <T, R>(
+  items: T[],
+  limit: number,
+  fn: (item: T, index: number) => Promise<R>,
+): Promise<R[]> => {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  const worker = async (): Promise<void> => {
+    while (next < items.length) {
+      const index = next;
+      next += 1;
+      results[index] = await fn(items[index], index);
+    }
+  };
+  const workers = Array.from(
+    { length: Math.max(1, Math.min(limit, items.length)) },
+    () => worker(),
+  );
+  await Promise.all(workers);
+  return results;
+};
+
 // Operaciones mínimas sobre archivos, inyectadas para probar sin
 // Expo. Las URIs pueden ser file:// (privado) o content:// (SAF);
 // la implementación real usa la API nueva de expo-file-system, cuyo
@@ -358,10 +384,13 @@ export const repairTimestampedSharedFiles = async (
   for (const entry of rootEntries) {
     if (entry.isDirectory) dirs.push({ uri: entry.uri, label: entry.name });
   }
-  for (const { uri: dirUri, label } of dirs) {
-    const entries = await ops
-      .listDir(dirUri)
-      .catch(() => [] as SharedDirEntry[]);
+  // Listar todas las carpetas en paralelo acotado; renombrar sigue
+  // en serie, un archivo a la vez, como antes.
+  const listings = await mapBounded(dirs, 4, async (dir) => ({
+    ...dir,
+    entries: await ops.listDir(dir.uri).catch(() => [] as SharedDirEntry[]),
+  }));
+  for (const { uri: dirUri, label, entries } of listings) {
     const candidates = entries.filter(
       (entry) => !entry.isDirectory && stripTimestampPrefix(entry.name) !== null,
     );

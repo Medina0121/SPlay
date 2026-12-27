@@ -38,6 +38,12 @@ import {
   type Manifest,
 } from '../services/manifestCore';
 import { readLyrics, scanLibrary } from '../services/library';
+import { loadLibraryCache, saveLibraryCache } from '../services/libraryCache';
+import {
+  buildLibraryCache,
+  libraryCacheApplies,
+  presentByFolderFromCache,
+} from '../services/libraryCacheCore';
 import { runSharedMigration, runSharedTimestampRepair } from '../services/sharedLibrary';
 import { checkServer } from '../services/spoApi';
 import Constants, { AppOwnership, ExecutionEnvironment } from 'expo-constants';
@@ -246,13 +252,19 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
   }, [manifest]);
   const remappedRef = useRef<string>('');
   const scannedForRef = useRef<string | null | undefined>(undefined);
-  const rescan = useCallback(async (force = false): Promise<void> => {
+  // La reparación de nombres con timestamp lista toda la carpeta;
+  // es trabajo de una vez por carpeta y sesión, no de cada rescan
+  // (cada descarga terminada forzaba un rescan completo con ella).
+  const timestampRepairDoneForRef = useRef<Set<string>>(new Set());
+  const scanInFlightRef = useRef<Promise<void> | null>(null);
+  const scanPendingRef = useRef(false);
+  const doRescan = useCallback(async (force = false): Promise<void> => {
     // Al arrancar, settings pasa de null a la carpeta guardada y el
     // efecto disparaba dos escaneos SAF seguidos. Sin force, cada
     // carpeta se escanea una vez; el boton y Descargas fuerzan.
     if (!force && scannedForRef.current === settings.musicDirUri) return;
     scannedForRef.current = settings.musicDirUri;
-    const timer = setTimeout(() => setScanning(true), 0);
+    setScanning(true);
     try {
       // Lo ya descargado en privado se mueve a la carpeta elegida
       // antes de escanear, solo en celular Android. Idempotente: con
@@ -263,14 +275,21 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
         Platform.OS === 'android' &&
         !isTV
       ) {
+        // Con la interna vacía la migración no toca SAF: el chequeo
+        // barato va primero y solo se paga si hay algo que mover.
         await runSharedMigration(settings.musicDirUri).catch(() => undefined);
         // Archivos que una descarga vieja dejó con el nombre del
         // staging (<timestamp>-<final>): se renombran al final
         // correcto antes de escanear, para que la biblioteca lea
         // bien artista/título y Cuidado no los marque faltantes.
-        await runSharedTimestampRepair(settings.musicDirUri).catch(
-          () => undefined,
-        );
+        // Una vez por carpeta y sesión basta: lo nuevo ya se guarda
+        // con su nombre final.
+        if (!timestampRepairDoneForRef.current.has(settings.musicDirUri)) {
+          timestampRepairDoneForRef.current.add(settings.musicDirUri);
+          await runSharedTimestampRepair(settings.musicDirUri).catch(
+            () => undefined,
+          );
+        }
       }
       const result = await scanLibrary(settings.musicDirUri, manifestRef.current);
       // Identidad estable: favoritos/estadísticas/offset que vivían
@@ -308,13 +327,49 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
       setTotalTracks(result.totalTracks);
       setWithLyrics(result.withLyrics);
       setFolderError(result.folderError);
+      // Caché para el próximo arranque: se pinta al instante y el
+      // escaneo refresca detrás. Con error de carpeta no se guarda:
+      // una lectura parcial no debe pisar la última biblioteca buena.
+      if (!result.folderError) {
+        saveLibraryCache(
+          buildLibraryCache({
+            musicDirUri: settings.musicDirUri,
+            collections: result.collections,
+            savedAt: Date.now(),
+          }),
+        ).catch(() => undefined);
+      }
     } finally {
-      clearTimeout(timer);
       setScanning(false);
     }
-    // El indicador se enciende tras el primer tick para no bloquear
-    // el render inicial del escaneo.
   }, [settings.musicDirUri]);
+
+  // Un solo escaneo a la vez: si llega otro pedido mientras corre
+  // (descarga terminada + botón), se encola una pasada más en vez
+  // de correr dos escaneos SAF peleando por pintar el resultado.
+  const rescan = useCallback(
+    async (force = false): Promise<void> => {
+      if (scanInFlightRef.current) {
+        scanPendingRef.current = true;
+        return scanInFlightRef.current;
+      }
+      const run = (async (): Promise<void> => {
+        let nextForce = force;
+        do {
+          scanPendingRef.current = false;
+          await doRescan(nextForce);
+          nextForce = true;
+        } while (scanPendingRef.current);
+      })();
+      scanInFlightRef.current = run;
+      try {
+        await run;
+      } finally {
+        if (scanInFlightRef.current === run) scanInFlightRef.current = null;
+      }
+    },
+    [doRescan],
+  );
 
   const refreshServer = useCallback(async (): Promise<void> => {
     if (!baseUrl) {
@@ -345,7 +400,23 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
       }),
       loadFavorites().then((loaded) => { if (alive) setFavorites(loaded); }),
       loadLyricsOffsets().then((loaded) => { if (alive) setLyricsOffsets(loaded); }),
-      loadSettings().then((loaded) => { if (alive) setSettings(loaded); }),
+      (async (): Promise<void> => {
+        const [loaded, cache] = await Promise.all([
+          loadSettings(),
+          loadLibraryCache(),
+        ]);
+        if (!alive) return;
+        setSettings(loaded);
+        // Última biblioteca conocida al instante, si es de la
+        // misma carpeta: el escaneo de fondo la refresca y el
+        // indicador «escaneando…» dice que aún no es la foto final.
+        if (libraryCacheApplies(cache, loaded.musicDirUri)) {
+          setCollections(cache.collections);
+          setPresentByFolder(presentByFolderFromCache(cache));
+          setTotalTracks(cache.totalTracks);
+          setWithLyrics(cache.withLyrics);
+        }
+      })(),
       loadManifest().then((loaded) => {
         if (!alive) return;
         manifestRef.current = loaded.manifest;
