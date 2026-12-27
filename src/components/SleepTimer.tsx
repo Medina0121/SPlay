@@ -126,7 +126,7 @@ const styles = StyleSheet.create({
     borderWidth: 2,
     borderColor: 'transparent',
   },
-  chipActive: { borderColor: colors.cyan, backgroundColor: colors.surface },
+  chipActive: { borderColor: colors.accent, backgroundColor: colors.surface },
   chipTextActive: { fontWeight: '900', textDecorationLine: 'underline' },
   chipCancel: { backgroundColor: 'transparent', borderColor: colors.danger },
   chipText: { color: colors.text, fontWeight: '700', fontSize: sizes.smallFont },

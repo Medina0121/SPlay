@@ -26,7 +26,8 @@ import {
   type HistoryEntry,
 } from '../services/manifestCore';
 import { parseSpotifyKind } from '../services/spoApi';
-import { FocusPressable } from '../components/ui';
+import { Disclosure, FocusPressable } from '../components/ui';
+import { egressSummary, nextExpanded } from '../services/disclosureCore';
 import { EgressHealthList } from '../components/EgressHealth';
 
 const HistoryRow = memo(({ item }: { item: HistoryEntry }): React.JSX.Element => {
@@ -92,6 +93,7 @@ export const ActivityScreen = (): React.JSX.Element => {
   const ops = useOperations();
   const [url, setUrl] = useState('');
   const [trackDest, setTrackDest] = useState<string | null>(null);
+  const [expanded, setExpanded] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
   const kind = parseSpotifyKind(url);
   const active = ops.active;
@@ -125,17 +127,17 @@ export const ActivityScreen = (): React.JSX.Element => {
 
   const serverText =
     ops.serverMode === 'unpaired'
-      ? 'Sin emparejar: la invitación se pega en Ajustes, Descargas. La biblioteca local funciona sin servidor.'
+      ? 'Sin emparejar · Ajustes, Descargas'
       : ops.serverMode === 'v2'
-        ? 'Servidor de casa listo: descarga, revisión y reparación de playlists.'
+        ? 'Servidor de casa listo'
         : ops.serverMode === 'legacy'
-          ? 'Servidor de casa en modo clásico: descarga disponible; revisión y reparación llegan con la actualización del servidor.'
+          ? 'Servidor de casa · modo clásico'
           : ops.serverMode === 'unauthorized'
-            ? 'El servidor respondió, pero falta el código de acceso o no es correcto. Se escribe en Ajustes, Descargas.'
+            ? 'Falta el código de acceso · Ajustes, Descargas'
             : ops.serverMode === 'offline'
-              ? 'Sin conexión con el servicio de descargas. Se revisa la conexión y se reintenta.'
+              ? 'Sin conexión con el servicio de descargas'
               : ops.serverMode === 'error'
-                ? 'El servidor de casa respondió con un error. Se espera un rato y se reintenta.'
+                ? 'El servidor respondió con un error'
                 : 'Buscando el servicio de descargas…';
 
   const activeWaiting = active !== null && isWaitingPhase(active.phase);
@@ -164,7 +166,6 @@ export const ActivityScreen = (): React.JSX.Element => {
 
   const header = (
     <View>
-      <Text style={styles.kicker}>CABINA</Text>
       <Text style={styles.title} accessibilityRole="header">
         Actividad
       </Text>
@@ -194,21 +195,23 @@ export const ActivityScreen = (): React.JSX.Element => {
 
       {ops.capabilities?.youtubeEgresses &&
       ops.capabilities.youtubeEgresses.length > 0 ? (
-        <View style={styles.card}>
+        <Disclosure
+          label="Salidas de descarga"
+          value={egressSummary(
+            ops.capabilities.youtubeEgresses.map((e) => e.state ?? ''),
+          )}
+          expanded={expanded === 'salidas'}
+          onToggle={() => setExpanded((cur) => nextExpanded(cur, 'salidas'))}
+        >
           <EgressHealthList
             egresses={ops.capabilities.youtubeEgresses}
             now={now}
           />
-        </View>
+        </Disclosure>
       ) : null}
 
-      <View style={styles.card}>
+      <View style={styles.downloadBlock}>
         <Text style={styles.cardTitle}>Descargar desde Spotify</Text>
-        <Text style={styles.help}>
-          Playlist o álbum se guarda en su propia carpeta dentro de la app, sin
-          elegir carpetas. Canción suelta va a Descargas. Si la playlist ya está
-          vinculada, se buscan solo las nuevas.
-        </Text>
         <View style={styles.inputRow}>
           <TextInput
             value={url}
@@ -297,6 +300,17 @@ export const ActivityScreen = (): React.JSX.Element => {
                 : 'Descargar'}
           </Text>
         </FocusPressable>
+        <Disclosure
+          label="¿Dónde se guarda?"
+          expanded={expanded === 'guardado'}
+          onToggle={() => setExpanded((cur) => nextExpanded(cur, 'guardado'))}
+        >
+          <Text style={styles.help}>
+            Playlist o álbum se guarda en su propia carpeta dentro de la app,
+            sin elegir carpetas. Canción suelta va a Descargas. Si la playlist
+            ya está vinculada, se buscan solo las nuevas.
+          </Text>
+        </Disclosure>
       </View>
 
       {ops.message ? (
@@ -376,10 +390,7 @@ export const ActivityScreen = (): React.JSX.Element => {
       contentContainerStyle={styles.list}
       ListHeaderComponent={header}
       ListEmptyComponent={
-        <Text style={styles.emptyText}>
-          Sin operaciones todavía. La primera descarga aparece aquí con su
-          resultado.
-        </Text>
+        <Text style={styles.emptyText}>Sin operaciones todavía.</Text>
       }
       initialNumToRender={10}
       maxToRenderPerBatch={8}
@@ -397,8 +408,8 @@ const styles = StyleSheet.create({
     paddingBottom: spacing.xl,
     gap: spacing.sm,
   },
-  kicker: { color: colors.cyan, fontSize: sizes.smallFont, fontWeight: '900', letterSpacing: 1 },
-  title: { color: colors.text, fontSize: isTV ? 38 : 30, fontWeight: '900' },
+  kicker: { color: colors.muted, fontSize: sizes.smallFont, fontWeight: '800', letterSpacing: 0.6 },
+  title: { color: colors.text, fontSize: isTV ? 34 : 26, fontWeight: '900', letterSpacing: -0.5 },
   section: {
     color: colors.text,
     fontSize: isTV ? 24 : 18,
@@ -421,22 +432,22 @@ const styles = StyleSheet.create({
     borderColor: 'transparent',
   },
   card: {
-    backgroundColor: colors.surface,
-    borderColor: colors.border,
-    borderWidth: 1,
-    borderRadius: sizes.cardRadius,
-    padding: spacing.lg,
+    borderTopColor: colors.border,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    paddingVertical: spacing.lg,
     gap: spacing.sm,
     marginTop: spacing.lg,
+  },
+  downloadBlock: {
+    gap: spacing.sm,
+    marginTop: spacing.xl,
   },
   cardTitle: { color: colors.text, fontSize: sizes.bodyFont, fontWeight: '900' },
   inputRow: { flexDirection: 'row', gap: spacing.sm, alignItems: 'center' },
   input: {
     flex: 1,
     color: colors.text,
-    backgroundColor: colors.bg,
-    borderColor: colors.border,
-    borderWidth: 1,
+    backgroundColor: colors.surface,
     borderRadius: 999,
     minHeight: sizes.touchMin,
     paddingHorizontal: 16,
@@ -451,7 +462,7 @@ const styles = StyleSheet.create({
     borderWidth: 3,
     borderColor: 'transparent',
   },
-  smallBtnText: { color: colors.cyan, fontWeight: '800', fontSize: sizes.smallFont },
+  smallBtnText: { color: colors.text, fontWeight: '800', fontSize: sizes.smallFont },
   primaryBtn: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -483,9 +494,10 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.sm,
-    backgroundColor: colors.surfaceHigh,
-    borderRadius: sizes.cardRadius,
-    padding: spacing.md,
+    borderLeftColor: colors.accent,
+    borderLeftWidth: 3,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm,
     marginTop: spacing.lg,
   },
   messageText: { color: colors.text, flex: 1, fontSize: sizes.bodyFont },
@@ -495,7 +507,7 @@ const styles = StyleSheet.create({
     backgroundColor: colors.bg,
     overflow: 'hidden',
   },
-  progressFill: { height: 10, borderRadius: 5, backgroundColor: colors.cyan },
+  progressFill: { height: 10, borderRadius: 5, backgroundColor: colors.accent },
   cancelBtn: {
     alignSelf: 'flex-start',
     minHeight: sizes.touchMin,
@@ -511,10 +523,10 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.md,
-    backgroundColor: colors.surface,
-    borderRadius: sizes.cardRadius,
-    padding: spacing.md,
-    minHeight: isTV ? 84 : 72,
+    borderBottomColor: colors.border,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    paddingVertical: spacing.md,
+    minHeight: isTV ? 84 : 68,
   },
   historyMeta: { flex: 1, gap: 2 },
   historyTitle: { color: colors.text, fontSize: sizes.bodyFont, fontWeight: '700' },

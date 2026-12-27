@@ -164,7 +164,7 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     fontVariant: ['tabular-nums'],
   },
-  timeLabelActive: { color: colors.cyan, fontWeight: '900' },
+  timeLabelActive: { color: colors.text, fontWeight: '900' },
   progressTrack: {
     position: 'absolute',
     left: 0,
@@ -177,7 +177,7 @@ const styles = StyleSheet.create({
     overflow: 'hidden',
   },
   progressTrackActive: { marginTop: -3, height: 6, borderRadius: 3 },
-  progressFill: { height: '100%', backgroundColor: colors.cyan },
+  progressFill: { height: '100%', backgroundColor: colors.accent },
   thumb: {
     position: 'absolute',
     top: '50%',

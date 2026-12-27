@@ -1,5 +1,5 @@
 // S!Play — app nativa de música de spo (Expo SDK 58 + tvos).
-// Celular: barra inferior flotante en píldora + mini-reproductor.
+// Celular: barra inferior plana + mini-reproductor.
 // TV: barra lateral izquierda con foco cian, como H!Play.
 //
 // Navegación y botón atrás viven aquí: reproductor y karaoke son
@@ -25,7 +25,7 @@ import { SettingsScreen } from './src/screens/SettingsScreen';
 import { PlayerScreen } from './src/screens/PlayerScreen';
 import { MiniPlayer } from './src/components/MiniPlayer';
 import { UpdateChecker } from './src/components/UpdateChecker';
-import { accentFill, FocusPressable } from './src/components/ui';
+import { FocusPressable } from './src/components/ui';
 
 type IconName = React.ComponentProps<typeof Ionicons>['name'];
 
@@ -113,7 +113,7 @@ const Shell = (): React.JSX.Element => {
           <Text style={styles.logo}>
             S<Text style={styles.logoAccent}>!</Text>Play
           </Text>
-          <ActivityIndicator size="large" color={colors.cyan} />
+          <ActivityIndicator size="large" color={colors.accent} />
           <Text style={styles.loadingText}>Cargando tu biblioteca…</Text>
         </View>
       </SafeAreaView>
@@ -172,7 +172,7 @@ const Shell = (): React.JSX.Element => {
         <Ionicons
           name={item.icon}
           size={isTV ? 26 : 22}
-          color={active ? colors.text : colors.muted}
+          color={active ? colors.accent : colors.muted}
         />
         <Text style={[styles.tabLabel, active && styles.tabLabelActive]}>{item.label}</Text>
       </FocusPressable>
@@ -263,8 +263,7 @@ const styles = StyleSheet.create({
     padding: 20,
     gap: 10,
     borderRightColor: colors.border,
-    borderRightWidth: 1,
-    backgroundColor: colors.surface,
+    borderRightWidth: StyleSheet.hairlineWidth,
   },
   logo: { color: colors.text, fontSize: 34, fontWeight: '900', marginBottom: 18 },
   logoAccent: { color: colors.accent },
@@ -278,17 +277,14 @@ const styles = StyleSheet.create({
     borderRadius: sizes.cardRadius,
   },
   tvMain: { flex: 1, paddingBottom: 12 },
+  // Barra plana con hairline: sin píldora flotante de plantilla.
   pillBar: {
     flexDirection: 'row',
     justifyContent: 'space-around',
-    backgroundColor: colors.surface,
-    borderColor: colors.border,
-    borderWidth: 1,
-    borderRadius: 999,
-    marginHorizontal: 14,
-    marginTop: 10,
-    marginBottom: 10,
-    paddingVertical: 8,
+    borderTopColor: colors.border,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    paddingTop: 6,
+    paddingBottom: 4,
     paddingHorizontal: 8,
   },
   pillBtn: {
@@ -301,12 +297,9 @@ const styles = StyleSheet.create({
     paddingVertical: 6,
     borderRadius: 999,
   },
-  // Blanco sobre accentFill pasa AA (4.9:1); sobre el acento, no.
-  tabActive: { backgroundColor: accentFill },
+  // Activa por acento y peso, sin relleno: el magenta marca, no tapa.
+  tabActive: {},
   // Etiqueta legible: en TV nunca por debajo de 17dp.
   tabLabel: { color: colors.muted, fontSize: isTV ? 17 : 12, fontWeight: '700' },
-  // Activa clara sin adornos: fondo magenta (tabActive), icono y
-  // etiqueta blancos y peso 900 frente al 700 atenuado del resto.
-  // Sin bolita ni subrayado: en la píldora se leían como ruido.
   tabLabelActive: { color: colors.text, fontWeight: '900' },
 });

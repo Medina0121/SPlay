@@ -109,7 +109,7 @@ const StageControls = memo(({
         <Ionicons
           name={party ? 'sparkles' : 'sparkles-outline'}
           size={19}
-          color={party ? colors.cyan : colors.text}
+          color={party ? colors.accent : colors.text}
         />
         <Text style={[styles.exitText, party && styles.exitTextActive]}>Fiesta</Text>
       </FocusPressable>
@@ -130,7 +130,7 @@ const StageControls = memo(({
         accessibilityLabel="Ajustar sincronía de la letra"
         accessibilityState={{ expanded: syncOpen, selected: offset !== 0 }}
       >
-        <Ionicons name="timer-outline" size={19} color={offset !== 0 ? colors.cyan : colors.text} />
+        <Ionicons name="timer-outline" size={19} color={offset !== 0 ? colors.accent : colors.text} />
         <Text style={[styles.exitText, offset !== 0 && styles.exitTextActive]}>
           {offset !== 0 ? `${offset > 0 ? '+' : '−'}${Math.abs(offset).toFixed(1)} s` : 'Sincronía'}
         </Text>
@@ -147,6 +147,45 @@ const StageControls = memo(({
   );
 });
 StageControls.displayName = 'StageControls';
+
+// Fila de elección memoizada: sin micrófono repetido, la portada
+// y el título bastan; la actual se marca con icono de sonido.
+const KaraokeRow = memo(({
+  item,
+  index,
+  isCurrent,
+  onPlay,
+}: {
+  item: Track;
+  index: number;
+  isCurrent: boolean;
+  onPlay: (index: number) => void;
+}): React.JSX.Element => (
+  <FocusPressable
+    style={styles.row}
+    onPress={() => onPlay(index)}
+    hasTVPreferredFocus={isTV && index === 0}
+    accessibilityLabel={`Reproducir ${item.title}, ${item.artist}, en karaoke`}
+    accessibilityState={{ selected: isCurrent }}
+  >
+    <Cover track={item} size={isTV ? 64 : 56} />
+    <View style={styles.rowMeta}>
+      <Text
+        style={[styles.rowTitle, isCurrent && styles.rowTitleCurrent]}
+        numberOfLines={1}
+      >
+        {item.title}
+      </Text>
+      <Text style={styles.rowArtist} numberOfLines={1}>
+        {item.artist}
+      </Text>
+    </View>
+    {isCurrent ? (
+      <Ionicons name="volume-high" size={20} color={colors.accent} />
+    ) : null}
+  </FocusPressable>
+));
+KaraokeRow.displayName = 'KaraokeRow';
 
 export const KaraokeScreen = ({
   active,
@@ -166,8 +205,8 @@ export const KaraokeScreen = ({
   const [party, setParty] = useState(isTV);
   const [syncOpen, setSyncOpen] = useState(false);
   const [palette, setPalette] = useState<readonly [string, string, string]>([
-    '#281A24',
-    '#100B10',
+    '#1F1F23',
+    '#0A0A0C',
     colors.bg,
   ]);
   const lines = useLyrics(app.current);
@@ -193,6 +232,15 @@ export const KaraokeScreen = ({
   const toggleParty = useCallback((): void => setParty((v) => !v), []);
   const toggleSync = useCallback((): void => setSyncOpen((v) => !v), []);
   const chooseOther = useCallback((): void => setChoosing(true), []);
+  const playKaraokeAt = useCallback(
+    (index: number): void => {
+      setChoosing(false);
+      app.playTrack(withLyrics, index);
+    },
+    // app y withLyrics cambian juntos al cambiar la biblioteca.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [withLyrics],
+  );
   const onNext = useCallback((): void => app.next(), [app]);
 
   useEffect(() => {
@@ -228,7 +276,7 @@ export const KaraokeScreen = ({
       <View style={styles.root}>
         <Text style={styles.title}>Karaoke</Text>
         <Text style={styles.subtitle}>
-          Canciones con letra sincronizada.
+          {withLyrics.length} con letra sincronizada
         </Text>
         {current && lines.length === 0 ? (
           <Text style={styles.warn}>
@@ -239,34 +287,28 @@ export const KaraokeScreen = ({
           data={withLyrics}
           initialNumToRender={12}
           maxToRenderPerBatch={8}
+          updateCellsBatchingPeriod={50}
           windowSize={7}
           removeClippedSubviews
           keyExtractor={(item) => item.id}
           contentContainerStyle={styles.list}
+          getItemLayout={(_, index) => ({
+            length: isTV ? 88 : 76,
+            offset: (isTV ? 88 : 76) * index,
+            index,
+          })}
           ListEmptyComponent={
             <Text style={styles.subtitle}>
               Sin canciones con letra en la biblioteca.
             </Text>
           }
           renderItem={({ item, index }) => (
-            <FocusPressable
-              style={styles.row}
-              onPress={() => { setChoosing(false); app.playTrack(withLyrics, index); }}
-              hasTVPreferredFocus={isTV && index === 0}
-              accessibilityLabel={`Reproducir ${item.title}, ${item.artist}, en karaoke`}
-              accessibilityState={{ selected: item.id === currentId }}
-            >
-              <Cover track={item} size={isTV ? 60 : 50} />
-              <View style={styles.rowMeta}>
-                <Text style={styles.rowTitle} numberOfLines={1}>
-                  {item.title}
-                </Text>
-                <Text style={styles.rowArtist} numberOfLines={1}>
-                  {item.artist} · {item.collection}
-                </Text>
-              </View>
-              <Ionicons name="mic" size={20} color={colors.accent} />
-            </FocusPressable>
+            <KaraokeRow
+              item={item}
+              index={index}
+              isCurrent={item.id === currentId}
+              onPlay={playKaraokeAt}
+            />
           )}
         />
       </View>
@@ -376,24 +418,27 @@ export const KaraokeScreen = ({
 
 const styles = StyleSheet.create({
   root: { flex: 1, backgroundColor: colors.bg, paddingTop: isTV ? 28 : 14, paddingHorizontal: 18 },
-  title: { color: colors.text, fontSize: isTV ? 38 : 30, fontWeight: '900' },
+  title: { color: colors.text, fontSize: isTV ? 34 : 26, fontWeight: '900', letterSpacing: -0.5 },
   subtitle: { color: colors.muted, fontSize: sizes.bodyFont, marginTop: 4, marginBottom: 14 },
   warn: { color: colors.warn, fontSize: sizes.bodyFont, marginBottom: 10 },
-  list: { gap: 6, paddingBottom: 24 },
+  list: { paddingBottom: 24 },
   row: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 12,
-    padding: 8,
-    minHeight: sizes.touchMin,
+    gap: 14,
+    height: isTV ? 88 : 76,
+    paddingHorizontal: 4,
+    borderBottomColor: colors.border,
+    borderBottomWidth: StyleSheet.hairlineWidth,
     borderRadius: sizes.cardRadius,
   },
   rowMeta: { flex: 1 },
   rowTitle: { color: colors.text, fontSize: sizes.bodyFont, fontWeight: '700' },
+  rowTitleCurrent: { color: colors.accent },
   rowArtist: { color: colors.muted, fontSize: sizes.smallFont, marginTop: 2 },
   stage: { flex: 1, backgroundColor: colors.bg, paddingHorizontal: 20, paddingTop: isTV ? 24 : 12 },
   progressTrack: { height: 4, borderRadius: 2, backgroundColor: colors.surfaceHigh, overflow: 'hidden' },
-  progressFill: { height: 4, backgroundColor: colors.cyan },
+  progressFill: { height: 4, backgroundColor: colors.accent },
   nowPlaying: {
     color: colors.muted,
     fontSize: sizes.smallFont,
@@ -412,15 +457,13 @@ const styles = StyleSheet.create({
   partyLyrics: { flex: 1 },
   nextBox: {
     marginTop: 14,
-    backgroundColor: colors.surface,
-    borderColor: colors.border,
-    borderWidth: 1,
-    borderRadius: sizes.cardRadius,
-    padding: 12,
+    borderTopColor: colors.border,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    paddingTop: 12,
     alignSelf: 'stretch',
     gap: 8,
   },
-  nextLabel: { color: colors.cyan, fontWeight: '800', fontSize: sizes.smallFont, textTransform: 'uppercase' },
+  nextLabel: { color: colors.muted, fontWeight: '800', fontSize: sizes.smallFont },
   nextRow: { flexDirection: 'row', alignItems: 'center', gap: 11 },
   nextMeta: { flex: 1 },
   nextTitle: { color: colors.text, fontWeight: '800', fontSize: isTV ? 20 : 15 },
@@ -445,7 +488,7 @@ const styles = StyleSheet.create({
     borderRadius: 999,
     backgroundColor: colors.surface,
   },
-  exitBtnActive: { borderColor: colors.cyan },
+  exitBtnActive: { borderColor: colors.accent },
   exitText: { color: colors.text, fontWeight: '800', fontSize: sizes.bodyFont },
   exitTextActive: { fontWeight: '900', textDecorationLine: 'underline' },
 });

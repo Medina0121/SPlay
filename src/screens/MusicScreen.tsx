@@ -22,7 +22,7 @@ import { useBackHandler } from '../state/backHandler';
 import { pickMusicDirectory } from '../services/library';
 import { sortByMostPlayed, sortByRecent } from '../services/stats';
 import { findPlaylist } from '../services/manifestCore';
-import { Cover, FocusPressable } from '../components/ui';
+import { Cover, FadeIn, FocusPressable } from '../components/ui';
 import { PlaylistDetail, PlaylistMosaic } from '../components/PlaylistDetail';
 
 const normalize = (s: string): string =>
@@ -131,8 +131,6 @@ const TrackRow = memo(
     const metaParts = [
       plays > 0 ? `${plays} ${plays === 1 ? 'vez' : 'veces'}` : null,
       showLastAt && lastAt > 0 ? `Última: ${formatLastPlayed(lastAt)}` : null,
-      item.lyricsUri ? 'Con letra' : null,
-      favorite ? 'Favorito' : null,
     ].filter((part): part is string => part !== null);
     return (
       <View style={[styles.row, isCurrent && styles.rowCurrent]}>
@@ -219,13 +217,15 @@ const SystemCollectionCard = memo(
       accessibilityLabel={`${item.name}. ${item.detail}`}
       accessibilityHint="Abrir esta colección"
     >
-      <Ionicons name={item.icon} size={isTV ? 30 : 24} color={colors.cyan} />
-      <Text style={styles.systemCardName} numberOfLines={2}>
-        {item.name}
-      </Text>
-      <Text style={styles.systemCardDetail} numberOfLines={1}>
-        {item.detail}
-      </Text>
+      <Ionicons name={item.icon} size={isTV ? 24 : 20} color={colors.muted} />
+      <View>
+        <Text style={styles.systemCardName} numberOfLines={1}>
+          {item.name}
+        </Text>
+        <Text style={styles.systemCardDetail} numberOfLines={1}>
+          {item.detail}
+        </Text>
+      </View>
     </FocusPressable>
   ),
 );
@@ -250,15 +250,12 @@ const PlaylistCollectionCard = memo(
       accessibilityLabel={`${item.name}. ${item.detail}${item.linked ? '. Vinculada' : ''}`}
       accessibilityHint="Abrir esta playlist"
     >
-      <PlaylistMosaic tracks={item.tracks} size={width - spacing.md * 2} />
+      <PlaylistMosaic tracks={item.tracks} size={width} />
       <Text style={styles.playlistName} numberOfLines={1}>
         {item.name}
       </Text>
       <Text style={styles.playlistDetail} numberOfLines={1}>
         {item.detail}
-      </Text>
-      <Text style={item.linked ? styles.linkedBadge : styles.unlinkedBadge}>
-        {item.linked ? 'Vinculada' : 'Sin vincular'}
       </Text>
     </FocusPressable>
   ),
@@ -341,7 +338,7 @@ export const MusicScreen = ({
         name: 'Más escuchadas',
         detail:
           totalPlays > 0
-            ? `${totalPlays} ${totalPlays === 1 ? 'reproducción' : 'reproducciones'}`
+            ? `${totalPlays} ${totalPlays === 1 ? 'vez' : 'veces'}`
             : 'Sin reproducciones',
         icon: 'flame-outline',
       },
@@ -363,7 +360,7 @@ export const MusicScreen = ({
       {
         key: 'con-letra',
         name: 'Con letra',
-        detail: `${withLyrics} con letra`,
+        detail: `${withLyrics} canciones`,
         icon: 'text-outline',
       },
     ];
@@ -374,7 +371,7 @@ export const MusicScreen = ({
       collections.map((c) => ({
         key: c.name,
         name: c.name,
-        detail: `${c.tracks.length} ${c.tracks.length === 1 ? 'canción' : 'canciones'} · ${c.tracks.filter((t) => t.lyricsUri).length} con letra`,
+        detail: `${c.tracks.length} ${c.tracks.length === 1 ? 'canción' : 'canciones'}`,
         tracks: c.tracks,
         linked: c.playlistLocalId
           ? (findPlaylist(manifest, c.playlistLocalId)?.linked ?? false)
@@ -467,9 +464,26 @@ export const MusicScreen = ({
 
   const homeHeader = (
     <View>
-      <Text style={styles.sectionTitle} accessibilityRole="header">
-        Biblioteca
-      </Text>
+      {current ? (
+        <FocusPressable
+          style={styles.continueRow}
+          onPress={onOpenPlayer}
+          accessibilityRole="button"
+          accessibilityLabel={`Seguir escuchando ${current.title}, ${current.artist}`}
+        >
+          <Cover track={current} size={isTV ? 96 : 72} />
+          <View style={styles.continueMeta}>
+            <Text style={styles.continueLabel}>Seguir escuchando</Text>
+            <Text style={styles.continueTitle} numberOfLines={1}>
+              {current.title}
+            </Text>
+            <Text style={styles.continueArtist} numberOfLines={1}>
+              {current.artist}
+            </Text>
+          </View>
+          <CurrentState />
+        </FocusPressable>
+      ) : null}
       <FlatList
         data={systemCards}
         horizontal
@@ -494,7 +508,6 @@ export const MusicScreen = ({
   return (
     <View style={styles.root}>
       <View style={styles.header}>
-        <Text style={styles.kicker}>CARTELERA</Text>
         <Text style={styles.logo} accessibilityRole="header">
           S<Text style={styles.logoAccent}>!</Text>Play
         </Text>
@@ -511,9 +524,7 @@ export const MusicScreen = ({
             Biblioteca vacía todavía
           </Text>
           <Text style={styles.emptyText}>
-            En Actividad se pega el link de una playlist y queda guardada en la
-            app, sin elegir carpetas. La carpeta externa es opcional, para
-            música que ya existe fuera.
+            En Actividad se pega el link de una playlist para descargarla.
           </Text>
           <FocusPressable
             style={styles.primaryBtn}
@@ -574,7 +585,7 @@ export const MusicScreen = ({
               <Text style={styles.emptyText}>
                 {scanning
                   ? 'Escaneando la carpeta…'
-                  : 'Sin playlists en esta carpeta. Las colecciones anteriores siguen disponibles.'}
+                  : 'Sin playlists en esta carpeta.'}
               </Text>
             ) : undefined
           }
@@ -582,12 +593,14 @@ export const MusicScreen = ({
           maxToRenderPerBatch={6}
           windowSize={5}
           removeClippedSubviews
-          renderItem={({ item }) => (
-            <PlaylistCollectionCard
-              item={item}
-              width={playlistCardWidth}
-              onOpen={onOpenCard}
-            />
+          renderItem={({ item, index }) => (
+            <FadeIn index={index}>
+              <PlaylistCollectionCard
+                item={item}
+                width={playlistCardWidth}
+                onOpen={onOpenCard}
+              />
+            </FadeIn>
           )}
         />
       ) : detailCollection ? (
@@ -659,11 +672,11 @@ export const MusicScreen = ({
                     : searching
                       ? `Sin resultados para “${debouncedQuery.trim()}”.`
                       : view === 'favoritos'
-                        ? 'Sin favoritos. El corazón en una canción o en el reproductor marca un favorito.'
+                        ? 'Sin favoritos todavía.'
                         : view === 'mas-escuchadas'
-                          ? 'Sin reproducciones registradas. Una canción suma cuando se reproduce al menos 30 segundos o la mitad, lo que sea menor.'
+                          ? 'Sin reproducciones registradas.'
                           : view === 'recientes'
-                            ? 'Sin reproducciones recientes. Las canciones escuchadas aparecen aquí, de la más reciente a la más antigua.'
+                            ? 'Sin reproducciones recientes.'
                             : 'Sin canciones en esta colección.'}
                 </Text>
               ) : undefined
@@ -693,8 +706,7 @@ export const MusicScreen = ({
 const styles = StyleSheet.create({
   root: { flex: 1, backgroundColor: colors.bg, paddingTop: isTV ? 28 : 14, paddingHorizontal: isTV ? sizes.tvOverscan : 0 },
   header: { paddingHorizontal: spacing.lg, marginBottom: spacing.sm },
-  kicker: { color: colors.cyan, fontSize: sizes.smallFont, fontWeight: '900', letterSpacing: 1 },
-  logo: { color: colors.text, fontSize: isTV ? 38 : 30, fontWeight: '900' },
+  logo: { color: colors.text, fontSize: isTV ? 34 : 26, fontWeight: '900', letterSpacing: -0.5 },
   logoAccent: { color: colors.accent },
   subtitle: { color: colors.muted, fontSize: sizes.smallFont, marginTop: 2 },
   empty: { alignItems: 'center', padding: spacing.xl, gap: spacing.sm },
@@ -726,10 +738,8 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.sm,
-    marginHorizontal: spacing.md,
+    marginHorizontal: spacing.lg,
     backgroundColor: colors.surface,
-    borderColor: colors.border,
-    borderWidth: 1,
     borderRadius: 999,
     paddingLeft: 14,
     paddingRight: spacing.xs,
@@ -771,20 +781,19 @@ const styles = StyleSheet.create({
     paddingBottom: spacing.xs,
   },
   systemCard: {
-    width: isTV ? 184 : 136,
-    minHeight: isTV ? 124 : 104,
+    flexDirection: 'row',
+    alignItems: 'center',
+    minHeight: sizes.touchMin,
+    paddingVertical: spacing.sm,
+    paddingHorizontal: spacing.md,
+    gap: spacing.sm,
+    borderRadius: 999,
     backgroundColor: colors.surface,
-    borderColor: colors.border,
-    borderWidth: 2,
-    borderRadius: sizes.cardRadius,
-    padding: spacing.md,
-    gap: spacing.xs,
   },
   systemCardName: {
     color: colors.text,
-    fontSize: isTV ? 19 : 15,
+    fontSize: isTV ? 17 : 14,
     fontWeight: '800',
-    marginTop: spacing.xs,
   },
   systemCardDetail: { color: colors.muted, fontSize: sizes.smallFont },
   grid: {
@@ -793,13 +802,10 @@ const styles = StyleSheet.create({
     paddingBottom: spacing.xl,
   },
   gridRow: { gap: spacing.md, marginBottom: spacing.lg },
+  // Sin tarjeta: la portada manda y el nombre va debajo, como en
+  // cualquier biblioteca de música seria.
   playlistCard: {
-    backgroundColor: colors.surface,
-    borderColor: colors.border,
-    borderWidth: 2,
-    borderRadius: sizes.cardRadius,
-    padding: spacing.md,
-    gap: spacing.xs,
+    gap: 2,
   },
   playlistIcon: {
     alignItems: 'center',
@@ -814,8 +820,6 @@ const styles = StyleSheet.create({
     marginTop: spacing.sm,
   },
   playlistDetail: { color: colors.muted, fontSize: sizes.smallFont },
-  linkedBadge: { color: colors.cyan, fontSize: sizes.smallFont, fontWeight: '800' },
-  unlinkedBadge: { color: colors.muted, fontSize: sizes.smallFont, fontWeight: '700' },
   listHead: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -835,7 +839,7 @@ const styles = StyleSheet.create({
     borderWidth: 2,
     borderColor: 'transparent',
   },
-  backText: { color: colors.cyan, fontWeight: '700', fontSize: sizes.smallFont },
+  backText: { color: colors.text, fontWeight: '700', fontSize: sizes.smallFont },
   listTitleBlock: { flex: 1 },
   listTitle: { color: colors.text, fontWeight: '800', fontSize: isTV ? 22 : 17 },
   listSubtitle: { color: colors.muted, fontSize: sizes.smallFont, marginTop: 2 },
@@ -865,7 +869,7 @@ const styles = StyleSheet.create({
   rowTitle: { color: colors.text, fontSize: sizes.bodyFont, fontWeight: '700' },
   rowTitleCurrent: { color: colors.accent },
   rowArtist: { color: colors.muted, fontSize: sizes.smallFont, marginTop: 2 },
-  rowDetail: { color: colors.cyan, fontSize: sizes.smallFont, marginTop: 2 },
+  rowDetail: { color: colors.muted, fontSize: sizes.smallFont, marginTop: 2 },
   currentState: { alignItems: 'center', gap: 2 },
   currentStateText: { color: colors.accent, fontSize: 11, fontWeight: '700' },
   rowAction: {
@@ -877,4 +881,22 @@ const styles = StyleSheet.create({
     borderWidth: 2,
     borderColor: 'transparent',
   },
+  continueRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.md,
+    paddingVertical: spacing.md,
+    borderBottomColor: colors.border,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  continueMeta: { flex: 1, gap: 2 },
+  continueLabel: {
+    color: colors.accent,
+    fontSize: sizes.smallFont,
+    fontWeight: '800',
+    textTransform: 'uppercase',
+    letterSpacing: 0.6,
+  },
+  continueTitle: { color: colors.text, fontSize: isTV ? 24 : 19, fontWeight: '900' },
+  continueArtist: { color: colors.muted, fontSize: sizes.bodyFont },
 });

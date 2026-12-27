@@ -19,7 +19,8 @@ import {
   usesLocalServer,
 } from '../services/settings';
 import { decodeInvite, encodeInvite } from '../services/manifestCore';
-import { FocusPressable } from '../components/ui';
+import { Disclosure, FocusPressable } from '../components/ui';
+import { egressSummary, nextExpanded } from '../services/disclosureCore';
 import { SleepTimerControl } from '../components/SleepTimer';
 import { CastButton } from '../components/CastSheet';
 import { EgressHealthList } from '../components/EgressHealth';
@@ -30,6 +31,9 @@ export const SettingsScreen = (): React.JSX.Element => {
   const ops = useOperations();
   const [libraryMessage, setLibraryMessage] = useState<string | null>(null);
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [expanded, setExpanded] = useState<string | null>(null);
+  const toggle = (id: string): void =>
+    setExpanded((cur) => nextExpanded(cur, id));
   const [codeDraft, setCodeDraft] = useState<string | null>(null);
   const [inviteDraft, setInviteDraft] = useState('');
   const [pairingMessage, setPairingMessage] = useState<string | null>(null);
@@ -95,22 +99,21 @@ export const SettingsScreen = (): React.JSX.Element => {
 
   const healthText =
     ops.serverMode === 'v2'
-      ? 'Servidor de casa listo, con revisión y reparación de playlists.'
+      ? 'Servidor de casa listo'
       : ops.serverMode === 'legacy'
-        ? 'Servidor de casa en modo clásico: descarga sí; revisión y reparación, con su actualización.'
+        ? 'Servidor de casa · modo clásico'
         : ops.serverMode === 'unauthorized'
-          ? 'El servidor respondió, pero falta el código de acceso o no es correcto. Se escribe abajo.'
+          ? 'Falta el código de acceso o no es correcto'
           : ops.serverMode === 'offline'
-            ? 'Sin conexión con el servidor. Se revisa la conexión y se reintenta.'
+            ? 'Sin conexión con el servidor'
             : ops.serverMode === 'error'
-              ? 'El servidor de casa respondió con un error. Se espera un rato y se reintenta.'
+              ? 'El servidor respondió con un error'
               : ops.serverMode === 'unpaired'
-                ? 'Sin emparejar todavía.'
+                ? 'Sin emparejar todavía'
                 : 'Comprobando el servidor…';
 
   return (
     <ScrollView style={styles.root} contentContainerStyle={styles.content}>
-      <Text style={styles.kicker}>CABINA</Text>
       <Text style={styles.title} accessibilityRole="header">
         Ajustes
       </Text>
@@ -118,13 +121,24 @@ export const SettingsScreen = (): React.JSX.Element => {
       <Text style={styles.section} accessibilityRole="header">
         Biblioteca
       </Text>
-      <Text style={styles.help}>
-        {app.totalTracks} {app.totalTracks === 1 ? 'canción' : 'canciones'},{' '}
-        {app.withLyrics} con letra sincronizada.{' '}
-        {app.settings.musicDirUri
-          ? 'Las descargas nuevas se guardan en la carpeta elegida, en su playlist, y se ven en el gestor de archivos. Además se lee la carpeta elegida, sin copiar archivos.'
-          : 'Las descargas se guardan dentro de la app, en su playlist, sin elegir carpetas. La carpeta externa es opcional, para música que ya existe fuera de la app.'}
-      </Text>
+      <View style={styles.valueRow}>
+        <Text style={styles.valueLabel}>Canciones</Text>
+        <Text style={styles.valueText}>
+          {app.totalTracks} · {app.withLyrics} con letra
+        </Text>
+      </View>
+      <Disclosure
+        label="Dónde se guarda la música"
+        value={app.settings.musicDirUri ? 'Carpeta elegida' : 'En la app'}
+        expanded={expanded === 'biblioteca'}
+        onToggle={() => toggle('biblioteca')}
+      >
+        <Text style={styles.help}>
+          {app.settings.musicDirUri
+            ? 'Las descargas nuevas se guardan en la carpeta elegida, en su playlist, y se ven en el gestor de archivos. Además se lee la carpeta elegida, sin copiar archivos.'
+            : 'Las descargas se guardan dentro de la app, en su playlist, sin elegir carpetas. La carpeta externa es opcional, para música que ya existe fuera de la app.'}
+        </Text>
+      </Disclosure>
       {app.folderError ? <Text style={styles.error}>{app.folderError}</Text> : null}
       <View style={styles.row}>
         <FocusPressable
@@ -155,43 +169,63 @@ export const SettingsScreen = (): React.JSX.Element => {
       <Text style={styles.section} accessibilityRole="header">
         Reproducción
       </Text>
-      <Text style={styles.help}>
-        Pausa automática tras el tiempo elegido o al terminar la canción actual.
-        El mismo control está en el reproductor.
-      </Text>
       <View style={styles.sleepWrap}>
         <SleepTimerControl />
       </View>
+      <Disclosure
+        label="Temporizador de sueño"
+        expanded={expanded === 'sueno'}
+        onToggle={() => toggle('sueno')}
+      >
+        <Text style={styles.help}>
+          Pausa automática tras el tiempo elegido o al terminar la canción
+          actual. El mismo control está en el reproductor.
+        </Text>
+      </Disclosure>
 
       <Text style={styles.section} accessibilityRole="header">
         TV
       </Text>
-      <View style={styles.card}>
-        <View style={styles.statusRow}>
-          <Ionicons name="tv-outline" size={22} color={colors.cyan} />
-          <Text style={styles.cardTitle}>Transmitir a TV</Text>
-        </View>
+      {isTV ? (
         <Text style={styles.help}>
-          {isTV
-            ? 'El modo fiesta de Karaoke se activa solo en TV.'
-            : 'Se toca el botón, se elige la TV de la red de casa y la música con karaoke suena en la TV. No se instala nada en la TV.'}
+          El modo fiesta de Karaoke se activa solo en TV.
         </Text>
-        {isTV ? null : <CastButton />}
-      </View>
+      ) : (
+        <>
+          <CastButton />
+          <Disclosure
+            label="Cómo funciona"
+            expanded={expanded === 'tv'}
+            onToggle={() => toggle('tv')}
+          >
+            <Text style={styles.help}>
+              Se toca el botón, se elige la TV de la red de casa y la música
+              con karaoke suena en la TV. No se instala nada en la TV.
+            </Text>
+          </Disclosure>
+        </>
+      )}
 
       <Text style={styles.section} accessibilityRole="header">
         Letra y karaoke
       </Text>
-      <Text style={styles.help}>
-        La sincronía de la letra se revisa automáticamente al reproducir. El
-        ajuste manual está en la letra expandida del reproductor y en karaoke;
-        tiene prioridad sobre el automático.
-      </Text>
+      <Disclosure
+        label="Sincronía de la letra"
+        value="Automática"
+        expanded={expanded === 'letra'}
+        onToggle={() => toggle('letra')}
+      >
+        <Text style={styles.help}>
+          La sincronía de la letra se revisa automáticamente al reproducir. El
+          ajuste manual está en la letra expandida del reproductor y en
+          karaoke; tiene prioridad sobre el automático.
+        </Text>
+      </Disclosure>
 
       <Text style={styles.section} accessibilityRole="header">
         Descargas
       </Text>
-      <View style={styles.card}>
+      <View style={styles.downloadBlock}>
         <View style={styles.statusRow}>
           <View
             style={[
@@ -222,19 +256,43 @@ export const SettingsScreen = (): React.JSX.Element => {
           </FocusPressable>
         </View>
         <Text style={styles.help}>{healthText}</Text>
-        <EgressHealthList egresses={ops.capabilities?.youtubeEgresses} />
-        <Text style={styles.help}>
-          {secureOk === false
-            ? 'Este dispositivo no ofrece custodia segura: el emparejamiento se guarda en el almacenamiento de la app.'
-            : 'El emparejamiento y el código se guardan en la custodia segura del dispositivo.'}
-        </Text>
+        {ops.capabilities?.youtubeEgresses &&
+        ops.capabilities.youtubeEgresses.length > 0 ? (
+          <Disclosure
+            label="Salidas de descarga"
+            value={egressSummary(
+              ops.capabilities.youtubeEgresses.map((e) => e.state ?? ''),
+            )}
+            expanded={expanded === 'salidas'}
+            onToggle={() => toggle('salidas')}
+          >
+            <EgressHealthList egresses={ops.capabilities.youtubeEgresses} />
+          </Disclosure>
+        ) : null}
+        <Disclosure
+          label="Custodia del emparejamiento"
+          value={secureOk === false ? 'En la app' : 'Segura'}
+          expanded={expanded === 'custodia'}
+          onToggle={() => toggle('custodia')}
+        >
+          <Text style={styles.help}>
+            {secureOk === false
+              ? 'Este dispositivo no ofrece custodia segura: el emparejamiento se guarda en el almacenamiento de la app.'
+              : 'El emparejamiento y el código se guardan en la custodia segura del dispositivo.'}
+          </Text>
+        </Disclosure>
 
-        <Text style={styles.fieldLabel}>Invitación de emparejamiento</Text>
-        <Text style={styles.help}>
-          Quien ya usa la app genera la invitación desde aquí y la comparte en
-          persona. Se pega completa y el dispositivo queda listo, sin escribir
-          direcciones.
-        </Text>
+        <Disclosure
+          label="Invitación de emparejamiento"
+          expanded={expanded === 'invitacion'}
+          onToggle={() => toggle('invitacion')}
+        >
+          <Text style={styles.help}>
+            Quien ya usa la app genera la invitación desde aquí y la comparte
+            en persona. Se pega completa y el dispositivo queda listo, sin
+            escribir direcciones.
+          </Text>
+        </Disclosure>
         <TextInput
           style={styles.input}
           value={inviteDraft}
@@ -275,11 +333,25 @@ export const SettingsScreen = (): React.JSX.Element => {
         {pairingMessage ? <Text style={styles.message}>{pairingMessage}</Text> : null}
 
         <Text style={styles.fieldLabel}>Código de acceso</Text>
-        <Text style={styles.help}>
-          {paired && !app.settings.accessCode
-            ? 'Este dispositivo conoce el servidor, pero todavía no tiene el código. Pasa al probar en Expo Go: su almacenamiento es distinto al de la app instalada. Se escribe el mismo código y queda guardado aquí.'
-            : 'El mismo código compartido para usar el servidor de casa. La invitación ya lo trae; este campo sirve para corregirlo.'}
-        </Text>
+        {paired && !app.settings.accessCode ? (
+          <Text style={styles.help}>
+            Este dispositivo conoce el servidor, pero todavía no tiene el
+            código. Pasa al probar en Expo Go: su almacenamiento es distinto
+            al de la app instalada. Se escribe el mismo código y queda
+            guardado aquí.
+          </Text>
+        ) : (
+          <Disclosure
+            label="Para qué sirve"
+            expanded={expanded === 'codigo'}
+            onToggle={() => toggle('codigo')}
+          >
+            <Text style={styles.help}>
+              El mismo código compartido para usar el servidor de casa. La
+              invitación ya lo trae; este campo sirve para corregirlo.
+            </Text>
+          </Disclosure>
+        )}
         <TextInput
           style={styles.input}
           value={codeDraft ?? app.settings.accessCode}
@@ -367,11 +439,17 @@ export const SettingsScreen = (): React.JSX.Element => {
       <Text style={styles.section} accessibilityRole="header">
         Acerca de
       </Text>
-      <Text style={styles.help}>
-        S!Play reproduce la biblioteca local con letra sincronizada y karaoke.
-        Las playlists vinculadas se revisan y reparan desde su detalle, en
-        Cuidado.
-      </Text>
+      <Disclosure
+        label="Qué hace S!Play"
+        expanded={expanded === 'acerca'}
+        onToggle={() => toggle('acerca')}
+      >
+        <Text style={styles.help}>
+          S!Play reproduce la biblioteca local con letra sincronizada y
+          karaoke. Las playlists vinculadas se revisan y reparan desde su
+          detalle, en Cuidado.
+        </Text>
+      </Disclosure>
       <View style={styles.row}>
         <FocusPressable
           style={styles.primaryBtn}
@@ -392,8 +470,7 @@ const styles = StyleSheet.create({
     paddingTop: isTV ? 28 : 14,
     paddingBottom: 40,
   },
-  kicker: { color: colors.cyan, fontSize: sizes.smallFont, fontWeight: '900', letterSpacing: 1 },
-  title: { color: colors.text, fontSize: isTV ? 38 : 30, fontWeight: '900' },
+  title: { color: colors.text, fontSize: isTV ? 34 : 26, fontWeight: '900', letterSpacing: -0.5 },
   section: {
     color: colors.text,
     fontSize: isTV ? 24 : 18,
@@ -405,9 +482,7 @@ const styles = StyleSheet.create({
   row: { flexDirection: 'row', alignItems: 'center', gap: 10, marginTop: 12, flexWrap: 'wrap' },
   fieldLabel: { color: colors.muted, fontSize: sizes.smallFont, fontWeight: '700' },
   input: {
-    backgroundColor: colors.bg,
-    borderColor: colors.border,
-    borderWidth: 1,
+    backgroundColor: colors.surface,
     borderRadius: sizes.cardRadius,
     color: colors.text,
     fontSize: sizes.bodyFont,
@@ -440,17 +515,20 @@ const styles = StyleSheet.create({
   statusRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   dot: { width: 12, height: 12, borderRadius: 6 },
   error: { color: colors.danger, marginTop: 8, fontSize: sizes.bodyFont },
-  message: { color: colors.cyan, marginTop: 12, fontSize: sizes.bodyFont },
+  message: { color: colors.text, marginTop: 12, fontSize: sizes.bodyFont, fontWeight: '700' },
   sleepWrap: { marginTop: 12 },
-  card: {
-    backgroundColor: colors.surface,
-    borderColor: colors.border,
-    borderWidth: 1,
-    borderRadius: sizes.cardRadius,
-    padding: spacing.lg,
-    gap: spacing.sm,
-    marginTop: 4,
+  downloadBlock: { gap: spacing.sm, marginTop: 4 },
+  valueRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.md,
+    minHeight: sizes.touchMin,
+    borderBottomColor: colors.border,
+    borderBottomWidth: StyleSheet.hairlineWidth,
   },
+  valueLabel: { color: colors.text, fontSize: sizes.bodyFont, fontWeight: '700' },
+  valueText: { color: colors.muted, fontSize: sizes.bodyFont },
   cardTitle: { color: colors.text, fontSize: sizes.bodyFont, fontWeight: '900', flex: 1 },
   advanced: { gap: spacing.sm, marginTop: spacing.sm },
   iconBtn: {
