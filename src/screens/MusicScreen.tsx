@@ -21,7 +21,9 @@ import { useApp, useProgress } from '../state/AppProvider';
 import { useBackHandler } from '../state/backHandler';
 import { pickMusicDirectory } from '../services/library';
 import { sortByMostPlayed, sortByRecent } from '../services/stats';
+import { findPlaylist } from '../services/manifestCore';
 import { Cover, FocusPressable } from '../components/ui';
+import { PlaylistDetail, PlaylistMosaic } from '../components/PlaylistDetail';
 
 const normalize = (s: string): string =>
   s.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '');
@@ -73,7 +75,8 @@ type PlaylistCard = {
   key: ViewKey;
   name: string;
   detail: string;
-  coverTrack: Track | null;
+  tracks: Track[];
+  linked: boolean;
 };
 
 // Solo este indicador escucha el progreso: la lista no se
@@ -228,8 +231,8 @@ const SystemCollectionCard = memo(
 );
 SystemCollectionCard.displayName = 'SystemCollectionCard';
 
-// Playlist del usuario: tarjeta mayor con portada, nombre y
-// detalle alineados a la izquierda.
+// Playlist del usuario: mosaico 2x2 de portadas, nombre editorial
+// y estado de vínculo. Sin portadas, bloques de cartel.
 const PlaylistCollectionCard = memo(
   ({
     item,
@@ -244,26 +247,18 @@ const PlaylistCollectionCard = memo(
       style={[styles.playlistCard, { width }]}
       onPress={() => onOpen(item.key)}
       accessibilityRole="button"
-      accessibilityLabel={`${item.name}. ${item.detail}`}
+      accessibilityLabel={`${item.name}. ${item.detail}${item.linked ? '. Vinculada' : ''}`}
       accessibilityHint="Abrir esta playlist"
     >
-      {item.coverTrack ? (
-        <Cover track={item.coverTrack} size={width - spacing.md * 2} />
-      ) : (
-        <View
-          style={[
-            styles.playlistIcon,
-            { width: width - spacing.md * 2, height: width - spacing.md * 2 },
-          ]}
-        >
-          <Ionicons name="albums-outline" size={44} color={colors.accent} />
-        </View>
-      )}
+      <PlaylistMosaic tracks={item.tracks} size={width - spacing.md * 2} />
       <Text style={styles.playlistName} numberOfLines={1}>
         {item.name}
       </Text>
       <Text style={styles.playlistDetail} numberOfLines={1}>
         {item.detail}
+      </Text>
+      <Text style={item.linked ? styles.linkedBadge : styles.unlinkedBadge}>
+        {item.linked ? 'Vinculada' : 'Sin vincular'}
       </Text>
     </FocusPressable>
   ),
@@ -277,6 +272,7 @@ export const MusicScreen = ({
 }): React.JSX.Element => {
   const {
     collections,
+    manifest,
     totalTracks,
     withLyrics,
     folderError,
@@ -379,9 +375,12 @@ export const MusicScreen = ({
         key: c.name,
         name: c.name,
         detail: `${c.tracks.length} ${c.tracks.length === 1 ? 'canción' : 'canciones'} · ${c.tracks.filter((t) => t.lyricsUri).length} con letra`,
-        coverTrack: c.tracks[0] ?? null,
+        tracks: c.tracks,
+        linked: c.playlistLocalId
+          ? (findPlaylist(manifest, c.playlistLocalId)?.linked ?? false)
+          : false,
       })),
-    [collections],
+    [collections, manifest],
   );
 
   const visible: Track[] = useMemo(() => {
@@ -411,6 +410,11 @@ export const MusicScreen = ({
 
   const searching = debouncedQuery.trim().length > 0;
   const showGrid = view === 'inicio' && !searching;
+  const detailCollection =
+    !searching &&
+    !['inicio', 'todas', 'favoritos', 'con-letra', 'mas-escuchadas', 'recientes'].includes(view)
+      ? (collections.find((c) => c.name === view) ?? null)
+      : null;
   const viewTitle =
     view === 'todas'
       ? 'Todas'
@@ -490,6 +494,7 @@ export const MusicScreen = ({
   return (
     <View style={styles.root}>
       <View style={styles.header}>
+        <Text style={styles.kicker}>CARTELERA</Text>
         <Text style={styles.logo} accessibilityRole="header">
           S<Text style={styles.logoAccent}>!</Text>Play
         </Text>
@@ -499,31 +504,25 @@ export const MusicScreen = ({
         </Text>
       </View>
 
-      {!settings.musicDirUri ? (
+      {!settings.musicDirUri && totalTracks === 0 ? (
         <View style={styles.empty}>
-          <Ionicons name="folder-open-outline" size={44} color={colors.accent} />
+          <Ionicons name="albums-outline" size={44} color={colors.accent} />
           <Text style={styles.emptyTitle} accessibilityRole="header">
-            Sin carpeta de música
+            Biblioteca vacía todavía
           </Text>
           <Text style={styles.emptyText}>
-            Carpeta usada por spo en Termux: Almacenamiento interno › Music › Spotify.
-            La lectura es directa, sin copia de archivos.
+            En Actividad se pega el link de una playlist y queda guardada en la
+            app, sin elegir carpetas. La carpeta externa es opcional, para
+            música que ya existe fuera.
           </Text>
           <FocusPressable
             style={styles.primaryBtn}
             onPress={chooseFolder}
             accessibilityRole="button"
-            accessibilityLabel="Elegir carpeta de música"
+            accessibilityLabel="Elegir carpeta externa de música"
           >
-            <Text style={styles.primaryBtnText}>Elegir carpeta</Text>
+            <Text style={styles.primaryBtnText}>Carpeta externa (opcional)</Text>
           </FocusPressable>
-          {isTV ? (
-            <Text style={styles.emptyText}>
-              En TV el selector de carpeta puede no estar disponible en todos los
-              boxes. En ese caso, Descargas puede usar el servidor de la red local
-              (botón Transmitir a TV).
-            </Text>
-          ) : null}
         </View>
       ) : null}
 
@@ -591,6 +590,28 @@ export const MusicScreen = ({
             />
           )}
         />
+      ) : detailCollection ? (
+        <>
+          <View style={styles.listHead}>
+            <FocusPressable
+              style={styles.backBtn}
+              onPress={() => {
+                setView('inicio');
+                setQuery('');
+              }}
+              accessibilityRole="button"
+              accessibilityLabel="Volver a Inicio"
+            >
+              <Ionicons name="chevron-back" size={20} color={colors.cyan} />
+              <Text style={styles.backText}>Inicio</Text>
+            </FocusPressable>
+          </View>
+          <PlaylistDetail
+            collection={detailCollection}
+            onPlayTrack={playTrack}
+            onOpenPlayer={onOpenPlayer}
+          />
+        </>
       ) : (
         <>
           <View style={styles.listHead}>
@@ -670,8 +691,9 @@ export const MusicScreen = ({
 };
 
 const styles = StyleSheet.create({
-  root: { flex: 1, backgroundColor: colors.bg, paddingTop: isTV ? 28 : 14 },
+  root: { flex: 1, backgroundColor: colors.bg, paddingTop: isTV ? 28 : 14, paddingHorizontal: isTV ? sizes.tvOverscan : 0 },
   header: { paddingHorizontal: spacing.lg, marginBottom: spacing.sm },
+  kicker: { color: colors.cyan, fontSize: sizes.smallFont, fontWeight: '900', letterSpacing: 1 },
   logo: { color: colors.text, fontSize: isTV ? 38 : 30, fontWeight: '900' },
   logoAccent: { color: colors.accent },
   subtitle: { color: colors.muted, fontSize: sizes.smallFont, marginTop: 2 },
@@ -792,6 +814,8 @@ const styles = StyleSheet.create({
     marginTop: spacing.sm,
   },
   playlistDetail: { color: colors.muted, fontSize: sizes.smallFont },
+  linkedBadge: { color: colors.cyan, fontSize: sizes.smallFont, fontWeight: '800' },
+  unlinkedBadge: { color: colors.muted, fontSize: sizes.smallFont, fontWeight: '700' },
   listHead: {
     flexDirection: 'row',
     alignItems: 'center',
