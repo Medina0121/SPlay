@@ -59,7 +59,6 @@ export const EgressHealthList = memo(
     const at = now ?? Date.now();
     return (
       <View style={styles.wrap}>
-        <Text style={styles.title}>Salidas de descarga</Text>
         {egresses.map((egress, index) => {
           const name = egressDisplayName(egress, index, egresses);
           const stateText = egressStateText(egress, at);
@@ -88,7 +87,7 @@ export const EgressHealthList = memo(
               <Ionicons
                 name={isLimited(egress) ? 'hourglass-outline' : 'cloud-download-outline'}
                 size={20}
-                color={isLimited(egress) ? colors.warn : colors.cyan}
+                color={isLimited(egress) ? colors.warn : colors.muted}
               />
               <View style={styles.meta}>
                 <Text style={styles.name}>{name}</Text>
@@ -112,7 +111,6 @@ EgressHealthList.displayName = 'EgressHealthList';
 
 const styles = StyleSheet.create({
   wrap: { gap: spacing.sm },
-  title: { color: colors.text, fontSize: sizes.bodyFont, fontWeight: '900' },
   row: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm },
   dot: { width: 12, height: 12, borderRadius: 6 },
   meta: { flex: 1, gap: 2 },

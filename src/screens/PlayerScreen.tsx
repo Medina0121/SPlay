@@ -445,9 +445,6 @@ export const PlayerScreen = ({
         <Text style={styles.artist} numberOfLines={1}>
           {current.artist}
         </Text>
-        {app.lyricsOffsetSource(current.id) === 'auto' && offset !== 0 ? (
-          <Text style={styles.autoSyncBadge}>Sincronía automática</Text>
-        ) : null}
         {app.playerError ? (
           <PlayerErrorBanner
             error={app.playerError}
@@ -570,19 +567,18 @@ const styles = StyleSheet.create({
   },
   closeText: { color: colors.cyan, fontWeight: '700' },
   topRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
-  collection: { color: colors.muted, fontSize: sizes.smallFont, fontWeight: '700', textTransform: 'uppercase', flex: 1, textAlign: 'center' },
+  collection: { color: colors.muted, fontSize: sizes.smallFont, fontWeight: '700', flex: 1, textAlign: 'center' },
   coverBox: { alignItems: 'center', paddingVertical: isTV ? 30 : 20 },
   lyricsBox: { height: isTV ? 448 : 368, marginVertical: 10 },
   plainLyricsBox: {
-    backgroundColor: colors.surface,
-    borderColor: colors.border,
-    borderWidth: 1,
-    borderRadius: sizes.cardRadius,
-    padding: 16,
+    borderLeftColor: colors.accent,
+    borderLeftWidth: 3,
+    paddingHorizontal: 16,
+    paddingVertical: 8,
     gap: 8,
     marginVertical: 10,
   },
-  plainLyricsTitle: { color: colors.cyan, fontWeight: '900', fontSize: sizes.smallFont },
+  plainLyricsTitle: { color: colors.muted, fontWeight: '900', fontSize: sizes.smallFont },
   plainLyricsText: { color: colors.text, fontSize: sizes.bodyFont, lineHeight: sizes.bodyFont * 1.5 },
   lyricsHead: {
     flexDirection: 'row',
@@ -611,9 +607,8 @@ const styles = StyleSheet.create({
     backgroundColor: colors.surface,
   },
   lyricsCloseText: { color: colors.cyan, fontWeight: '700', fontSize: sizes.smallFont },
-  title: { color: colors.text, fontSize: sizes.titleFont, fontWeight: '900', textAlign: 'center' },
+  title: { color: colors.text, fontSize: isTV ? 30 : 24, fontWeight: '900', textAlign: 'center', letterSpacing: -0.4 },
   artist: { color: colors.muted, fontSize: sizes.bodyFont, textAlign: 'center', marginTop: 4 },
-  autoSyncBadge: { color: colors.cyan, textAlign: 'center', marginTop: 6, fontSize: sizes.smallFont, fontWeight: '700' },
   // Área táctil >=44dp aunque la pista visual sea de 5dp.
   seekRow: { flexDirection: 'row', justifyContent: 'center', flexWrap: 'wrap', gap: 10, marginTop: 14 },
   smallBtn: {
@@ -625,10 +620,10 @@ const styles = StyleSheet.create({
     paddingHorizontal: 14,
     paddingVertical: 8,
     borderRadius: 999,
-    backgroundColor: 'rgba(20,20,31,0.72)',
+    backgroundColor: 'rgba(20,20,23,0.72)',
   },
   // Estado activo no solo por color: borde + texto pesado/subrayado.
-  smallBtnActive: { borderColor: colors.cyan },
+  smallBtnActive: { borderColor: colors.accent },
   smallBtnText: { color: colors.muted, fontWeight: '700', fontSize: sizes.smallFont },
   smallBtnTextActive: { color: colors.text, fontWeight: '900', textDecorationLine: 'underline' },
   controls: {
@@ -652,7 +647,7 @@ const styles = StyleSheet.create({
     width: 6,
     height: 6,
     borderRadius: 3,
-    backgroundColor: colors.cyan,
+    backgroundColor: colors.accent,
   },
   playBtn: {
     width: isTV ? 88 : 74,
@@ -663,7 +658,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  repeatOne: { position: 'absolute', right: 2, top: 0, color: colors.cyan, fontSize: 11, fontWeight: '900' },
+  repeatOne: { position: 'absolute', right: 2, top: 0, color: colors.accent, fontSize: 11, fontWeight: '900' },
   previewWrap: { marginTop: 18 },
   sleepWrap: { marginTop: 14 },
 });

@@ -213,9 +213,6 @@ export const PlaylistDetail = ({
       <View style={styles.head}>
         <PlaylistMosaic tracks={tracks} size={isTV ? 168 : 128} />
         <View style={styles.headMeta}>
-          <Text style={styles.kicker}>
-            {playlist?.linked ? 'PLAYLIST VINCULADA' : 'PLAYLIST EN ESTE DISPOSITIVO'}
-          </Text>
           <Text style={styles.title} accessibilityRole="header">
             {collection.name}
           </Text>
@@ -226,7 +223,7 @@ export const PlaylistDetail = ({
           <Text style={styles.detail}>
             {playlist?.linked
               ? `Última revisión: ${formatDate(playlist.lastCheckedAt)}`
-              : 'Sin vínculo con el origen: no se revisan canciones nuevas ni faltantes.'}
+              : 'Sin vincular con el origen.'}
           </Text>
           {issues.length > 0 ? (
             <Text style={styles.careBadge}>
@@ -785,8 +782,7 @@ const styles = StyleSheet.create({
   mosaic: { flexDirection: 'row', flexWrap: 'wrap', gap: 4, borderRadius: sizes.cardRadius },
   mosaicCell: { borderRadius: 10, alignItems: 'center', justifyContent: 'center' },
   headMeta: { flex: 1, minWidth: 200, gap: spacing.xs, justifyContent: 'center' },
-  kicker: { color: colors.cyan, fontSize: sizes.smallFont, fontWeight: '900', letterSpacing: 1 },
-  title: { color: colors.text, fontSize: isTV ? 34 : 26, fontWeight: '900' },
+  title: { color: colors.text, fontSize: isTV ? 34 : 26, fontWeight: '900', letterSpacing: -0.5 },
   detail: { color: colors.muted, fontSize: sizes.bodyFont },
   careBadge: { color: colors.warn, fontSize: sizes.bodyFont, fontWeight: '800' },
   okBadge: { color: colors.ok, fontSize: sizes.bodyFont, fontWeight: '700' },
@@ -819,11 +815,9 @@ const styles = StyleSheet.create({
   secondaryBtnText: { color: colors.text, fontWeight: '800', fontSize: sizes.bodyFont },
   btnDisabled: { opacity: 0.45 },
   linkBox: {
-    backgroundColor: colors.surface,
-    borderColor: colors.border,
-    borderWidth: 1,
-    borderRadius: sizes.cardRadius,
-    padding: spacing.lg,
+    borderTopColor: colors.border,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    paddingTop: spacing.lg,
     gap: spacing.sm,
     marginTop: spacing.lg,
   },
@@ -833,9 +827,7 @@ const styles = StyleSheet.create({
   input: {
     flex: 1,
     color: colors.text,
-    backgroundColor: colors.bg,
-    borderColor: colors.border,
-    borderWidth: 1,
+    backgroundColor: colors.surface,
     borderRadius: 999,
     minHeight: sizes.touchMin,
     paddingHorizontal: 16,
@@ -850,7 +842,7 @@ const styles = StyleSheet.create({
     borderWidth: 3,
     borderColor: 'transparent',
   },
-  smallBtnText: { color: colors.cyan, fontWeight: '800', fontSize: sizes.smallFont },
+  smallBtnText: { color: colors.text, fontWeight: '800', fontSize: sizes.smallFont },
   proposal: { gap: spacing.sm, marginTop: spacing.sm },
   conflict: {
     backgroundColor: colors.bg,
@@ -877,21 +869,18 @@ const styles = StyleSheet.create({
     minHeight: sizes.touchMin,
     justifyContent: 'center',
     paddingHorizontal: 18,
-    borderRadius: 999,
-    backgroundColor: colors.surface,
-    borderWidth: 3,
-    borderColor: 'transparent',
+    borderBottomWidth: 3,
+    borderBottomColor: 'transparent',
   },
-  tabSelected: { backgroundColor: colors.surfaceHigh, borderColor: colors.accent },
+  tabSelected: { borderBottomColor: colors.accent },
   tabText: { color: colors.muted, fontWeight: '800', fontSize: sizes.bodyFont },
   tabTextSelected: { color: colors.text },
   careHead: { gap: spacing.xs, marginBottom: spacing.sm },
   messageBox: {
-    backgroundColor: colors.surfaceHigh,
-    borderColor: colors.warn,
-    borderWidth: 1,
-    borderRadius: 12,
-    padding: spacing.md,
+    borderLeftColor: colors.warn,
+    borderLeftWidth: 3,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm,
     marginTop: spacing.sm,
   },
   messageText: { color: colors.text, fontSize: sizes.bodyFont, fontWeight: '700' },
@@ -900,9 +889,9 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.md,
-    backgroundColor: colors.surface,
-    borderRadius: sizes.cardRadius,
-    padding: spacing.md,
+    borderBottomColor: colors.border,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    paddingVertical: spacing.md,
     minHeight: isTV ? 84 : 72,
   },
   emptyText: { color: colors.muted, fontSize: sizes.bodyFont, padding: spacing.lg, textAlign: 'center' },

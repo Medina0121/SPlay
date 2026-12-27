@@ -17,7 +17,8 @@ import {
 } from 'react-native';
 import { LinearGradient } from 'expo-linear-gradient';
 import { Ionicons } from '@expo/vector-icons';
-import { colors, isTV, sizes } from '../theme';
+import { colors, isTV, sizes, spacing } from '../theme';
+import { staggerDelay } from '../services/disclosureCore';
 import type { LyricLine, Track } from '../types';
 import { activeLineIndex } from '../services/lrc';
 import { Image } from 'expo-image';
@@ -29,12 +30,14 @@ import { peekCoverUri, requestCover } from '../services/cover';
 // El acento como texto sobre fondo oscuro sí pasa (5.6:1).
 export const accentFill = '#D81B6A';
 
+// Sin portada real: duotonos apagados, no arcoíris de plantilla.
+// La portada de verdad es la que pone el color en la app.
 const GRADIENTS: readonly (readonly [string, string])[] = [
-  ['#FF2E88', '#7C3AED'],
-  ['#22D3EE', '#2563EB'],
-  ['#FF2E88', '#F59E0B'],
-  ['#34D399', '#0EA5E9'],
-  ['#A855F7', '#FF2E88'],
+  ['#3F3F46', '#18181B'],
+  ['#831843', '#18181B'],
+  ['#44403C', '#1C1917'],
+  ['#27272A', '#09090B'],
+  ['#500724', '#18181B'],
 ];
 
 // Portada real extraída del audio; el degradado con inicial solo
@@ -146,6 +149,95 @@ export const FocusPressable = memo(({
   );
 });
 FocusPressable.displayName = 'FocusPressable';
+
+// Entrada suave de listas y tarjetas: solo opacity/transform con
+// driver nativo, retraso escalonado con techo. En la Mirati no
+// cuesta layout ni repinta texto.
+export const FadeIn = memo(({
+  index = 0,
+  children,
+  style,
+}: {
+  index?: number;
+  children: React.ReactNode;
+  style?: StyleProp<ViewStyle>;
+}): React.JSX.Element => {
+  const [anim] = useState(() => new Animated.Value(0));
+  useEffect(() => {
+    Animated.timing(anim, {
+      toValue: 1,
+      duration: 220,
+      delay: staggerDelay(index),
+      easing: Easing.out(Easing.quad),
+      useNativeDriver: true,
+    }).start();
+    // Solo al montar: reciclar la fila no re-anima.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  return (
+    <Animated.View
+      style={[
+        style,
+        {
+          opacity: anim,
+          transform: [
+            {
+              translateY: anim.interpolate({
+                inputRange: [0, 1],
+                outputRange: [10, 0],
+              }),
+            },
+          ],
+        },
+      ]}
+    >
+      {children}
+    </Animated.View>
+  );
+});
+FadeIn.displayName = 'FadeIn';
+
+// Fila desplegable: etiqueta + valor a la derecha y la explicación
+// detrás de un toque. Es la pieza que saca los párrafos de la
+// pantalla sin perder la información.
+export const Disclosure = memo(({
+  label,
+  value,
+  expanded,
+  onToggle,
+  children,
+}: {
+  label: string;
+  value?: string;
+  expanded: boolean;
+  onToggle: () => void;
+  children: React.ReactNode;
+}): React.JSX.Element => (
+  <View style={styles.disclosure}>
+    <FocusPressable
+      style={styles.disclosureHead}
+      onPress={onToggle}
+      accessibilityRole="button"
+      accessibilityState={{ expanded }}
+      accessibilityLabel={value ? `${label}: ${value}` : label}
+      accessibilityHint={expanded ? 'Ocultar el detalle' : 'Mostrar el detalle'}
+    >
+      <Text style={styles.disclosureLabel}>{label}</Text>
+      {value ? (
+        <Text style={styles.disclosureValue} numberOfLines={1}>
+          {value}
+        </Text>
+      ) : null}
+      <Ionicons
+        name={expanded ? 'chevron-up' : 'chevron-down'}
+        size={18}
+        color={colors.muted}
+      />
+    </FocusPressable>
+    {expanded ? <View style={styles.disclosureBody}>{children}</View> : null}
+  </View>
+));
+Disclosure.displayName = 'Disclosure';
 
 // Error de reproducción visible con salida: reintentar la misma
 // pista o saltar a la siguiente. Lo usan reproductor, mini y
@@ -431,6 +523,7 @@ const styles = StyleSheet.create({
   focused: {
     borderColor: colors.focus,
     borderWidth: 3,
+    transform: [{ scale: 1.02 }],
   },
   pressed: { transform: [{ scale: 0.96 }], opacity: 0.9 },
   errorBanner: {
@@ -512,19 +605,31 @@ const styles = StyleSheet.create({
   },
   lyricNext: { color: '#D1D5DB' },
   previewCard: {
-    backgroundColor: 'rgba(20,20,31,0.72)',
-    borderColor: colors.border,
-    borderWidth: 2,
-    borderRadius: sizes.cardRadius,
+    borderLeftColor: colors.accent,
+    borderLeftWidth: 3,
     paddingHorizontal: 16,
-    paddingVertical: 12,
+    paddingVertical: 10,
     minHeight: sizes.touchMin,
     gap: 3,
   },
   previewHead: { flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 4 },
-  previewTitle: { color: colors.text, fontWeight: '800', fontSize: sizes.smallFont, flex: 1 },
+  previewTitle: { color: colors.muted, fontWeight: '800', fontSize: sizes.smallFont, flex: 1 },
   previewActive: { color: colors.accent, fontSize: isTV ? 21 : 17, fontWeight: '900' },
   previewSide: { color: colors.muted, fontSize: isTV ? 18 : 15, fontWeight: '600' },
   previewNext: { color: '#D1D5DB', fontSize: isTV ? 18 : 15, fontWeight: '600' },
   previewEmpty: { color: colors.muted, fontSize: sizes.bodyFont },
+  disclosure: {
+    borderBottomColor: colors.border,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  disclosureHead: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+    minHeight: sizes.touchMin,
+    paddingVertical: spacing.sm,
+  },
+  disclosureLabel: { color: colors.text, fontSize: sizes.bodyFont, fontWeight: '700', flex: 1 },
+  disclosureValue: { color: colors.muted, fontSize: sizes.bodyFont, flexShrink: 1 },
+  disclosureBody: { paddingBottom: spacing.md, gap: spacing.sm },
 });

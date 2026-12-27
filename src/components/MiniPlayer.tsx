@@ -78,7 +78,6 @@ export const MiniPlayer = ({
               </Text>
               <Text style={styles.artist} numberOfLines={1}>
                 {current.artist}
-                {current.lyricsUri ? ' · Con letra' : ''}
               </Text>
             </View>
           </FocusPressable>
@@ -110,13 +109,10 @@ export const MiniPlayer = ({
 
 const styles = StyleSheet.create({
   wrap: {
-    backgroundColor: colors.surfaceHigh,
-    borderColor: colors.border,
-    borderWidth: 1,
-    borderRadius: sizes.cardRadius,
-    marginHorizontal: 12,
-    marginTop: 8,
-    paddingHorizontal: 8,
+    backgroundColor: colors.surface,
+    borderTopColor: colors.border,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: 12,
     paddingTop: 8,
     overflow: 'hidden',
   },
