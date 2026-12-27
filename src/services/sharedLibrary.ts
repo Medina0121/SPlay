@@ -14,17 +14,19 @@
 // no el nombre visible. Para content:// se decodifica con
 // safEntryName; para file:// el nombre ya viene bien.
 
-import { Directory, File } from 'expo-file-system';
+import { Directory, File, Paths } from 'expo-file-system';
 import { deleteAsync, getInfoAsync } from 'expo-file-system/legacy';
 import { downloadsDirectory, internalLibraryDirectory } from './library';
 import {
   kindOfFileName,
   migrateInternalToShared,
+  repairTimestampedSharedFiles,
   safEntryName,
   type InternalFile,
   type MigrationCounts,
   type SharedDirEntry,
   type SharedFsOps,
+  type TimestampRepairCounts,
 } from './sharedLibraryCore';
 
 const entryName = (entry: File | Directory): string =>
@@ -51,6 +53,16 @@ export const expoSharedFsOps: SharedFsOps = {
     await new File(fromFileUri).copy(new Directory(toDirUri), {
       overwrite: opts?.overwrite ?? false,
     });
+  },
+  // Renombra un archivo dentro de su propia carpeta. Solo se usa
+  // sobre staging en caché (file://): ahí el padre es una ruta
+  // normal y el destino se construye bien.
+  renameFile: async (fileUri: string, newName: string): Promise<string> => {
+    const file = new File(fileUri);
+    if (file.name === newName) return file.uri;
+    const dest = new File(file.parentDirectory, newName);
+    await file.move(dest, { overwrite: true });
+    return dest.uri;
   },
   moveIntoDir: async (
     fromFileUri: string,
@@ -116,6 +128,24 @@ export const gatherInternalFiles = (): InternalFile[] => {
     }
   }
   return files;
+};
+
+// Repara en la carpeta elegida los archivos que quedaron con el
+// nombre del staging (<timestamp>-<final>): los renombra al final
+// correcto para que la biblioteca lea bien artista/título y
+// Cuidado deje de marcarlos. Null sin carpeta elegida. Idempotente:
+// sin archivos con timestamp no hace nada, así que puede correr en
+// cada rescan.
+export const runSharedTimestampRepair = async (
+  musicDirUri: string | null,
+): Promise<TimestampRepairCounts | null> => {
+  if (!musicDirUri?.trim()) return null;
+  const stagingRoot = new Directory(Paths.cache, 'splay-repair');
+  if (!stagingRoot.exists) stagingRoot.create({ intermediates: true });
+  return repairTimestampedSharedFiles(expoSharedFsOps, {
+    rootUri: musicDirUri,
+    stagingDirUri: stagingRoot.uri,
+  });
 };
 
 // Migración de lo ya descargado en privado a la carpeta elegida.

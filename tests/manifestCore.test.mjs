@@ -166,6 +166,48 @@ test('cuidado: faltantes, letra, calidad, quitadas y duplicados', () => {
   assert.equal(removed.action, null);
 });
 
+test('cuidado: nombre con timestamp sigue faltante; con nombre final ya no', () => {
+  const pl = playlist({
+    tracks: [
+      track({
+        songId: '1',
+        title: 'Las Manos Quietas - 85 Versión',
+        artists: ['Carlos Pérez'],
+        fileName: 'Carlos Pérez - Las Manos Quietas (85 Versión).mp3',
+        lyricsState: 'synced',
+      }),
+      track({
+        songId: '2',
+        title: 'Animals',
+        artists: ['Martin Garrix'],
+        fileName: 'Martin Garrix - Animals.mp3',
+        lyricsState: 'synced',
+      }),
+    ],
+  });
+  // Lo que deja una descarga con el nombre del staging: el archivo
+  // está, pero el manifiesto espera el nombre final.
+  const withTimestamp = new Set([
+    '1798397758051-carlos pérez - las manos quietas (85 versión).mp3',
+    '1798397769590-martin garrix - animals.mp3',
+  ]);
+  const issuesTimestamp = careIssues(pl, withTimestamp);
+  assert.equal(
+    issuesTimestamp.filter((i) => i.kind === 'missing-audio').length,
+    2,
+  );
+  // Tras renombrar al final correcto, Cuidado ya no las marca.
+  const fixed = new Set([
+    'carlos pérez - las manos quietas (85 versión).mp3',
+    'martin garrix - animals.mp3',
+  ]);
+  const issuesFixed = careIssues(pl, fixed);
+  assert.equal(
+    issuesFixed.filter((i) => i.kind === 'missing-audio').length,
+    0,
+  );
+});
+
 test('knownTracks: excluye ids locales y refleja presencia', () => {
   const pl = playlist({
     tracks: [

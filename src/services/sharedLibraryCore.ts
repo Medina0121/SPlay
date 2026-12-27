@@ -47,6 +47,11 @@ export type SharedFsOps = {
     toDirUri: string,
     opts?: { overwrite?: boolean },
   ): Promise<void>;
+  // Renombra un archivo dentro de su propia carpeta y devuelve la
+  // URI nueva. Sin efecto si ya se llama así. Sirve para quitarle
+  // al staging el prefijo <timestamp>- antes de moverlo a la
+  // carpeta compartida: el move a carpeta conserva el nombre.
+  renameFile(fileUri: string, newName: string): Promise<string>;
   copyToFile(
     fromFileUri: string,
     toFileUri: string,
@@ -160,7 +165,14 @@ export const placeSharedFile = async (
   }
 
   try {
-    await ops.moveIntoDir(input.stagingUri, dirUri, {
+    // El staging baja como <timestamp>-<fileName> para no chocar
+    // en caché; al moverlo a la carpeta se conservaría ese nombre
+    // y la biblioteca leería el número como parte del cantante
+    // (y Cuidado seguiría marcando la pista como faltante, porque
+    // el manifiesto espera el nombre final). Se renombra en caché
+    // al nombre final antes de moverlo.
+    const renamedUri = await ops.renameFile(input.stagingUri, input.fileName);
+    await ops.moveIntoDir(renamedUri, dirUri, {
       overwrite: input.replace,
     });
     const after = await ops.listDir(dirUri);
@@ -285,6 +297,118 @@ export const migrateInternalToShared = async (
       } catch {
         counts.failed += 1;
         counts.failures.push(`${file.folder ?? 'Descargas'}/${file.name}`);
+      }
+    }
+  }
+  return counts;
+};
+
+// Prefijo de milisegundos que la descarga pone al staging
+// (<timestamp>-<Artista> - <Título>.mp3). En la carpeta compartida
+// el move conservaba ese nombre y la biblioteca leía el número
+// como parte del cantante, además de que Cuidado seguía marcando
+// la pista como faltante (el manifiesto espera el nombre final).
+const TIMESTAMP_PREFIX = /^(\d{12,})-(.+)$/;
+
+// Nombre final de un archivo con prefijo de timestamp, o null si
+// no lo tiene o si lo que queda no es audio ni letra.
+export const stripTimestampPrefix = (name: string): string | null => {
+  const match = TIMESTAMP_PREFIX.exec(name);
+  if (!match) return null;
+  const rest = match[2];
+  // Sin base (p. ej. "1798397758051-.mp3") no es una canción.
+  if (!rest || rest.lastIndexOf('.') <= 0) return null;
+  if (kindOfFileName(rest) === 'other') return null;
+  return rest;
+};
+
+export type TimestampRepairCounts = {
+  renamed: number;
+  deduped: number;
+  conflicts: number;
+  failed: number;
+  failures: string[];
+};
+
+// Renombra en la carpeta compartida los archivos que quedaron con
+// el nombre del staging (<timestamp>-<final>). Por archivo: copia
+// a temporal con el nombre final, mueve a la carpeta, verifica por
+// tamaño y entonces borra el original. Si el final ya existe con
+// el mismo tamaño, el viejo es duplicado y se borra; con otro
+// tamaño es conflicto y se dejan los dos. Un fallo no tumba el
+// resto. La letra (.lrc) se trata igual que el audio, así queda
+// con la misma base y el escaneo la asocia.
+export const repairTimestampedSharedFiles = async (
+  ops: SharedFsOps,
+  input: { rootUri: string; stagingDirUri: string },
+): Promise<TimestampRepairCounts> => {
+  const counts: TimestampRepairCounts = {
+    renamed: 0,
+    deduped: 0,
+    conflicts: 0,
+    failed: 0,
+    failures: [],
+  };
+  const rootEntries = await ops
+    .listDir(input.rootUri)
+    .catch(() => [] as SharedDirEntry[]);
+  const dirs: { uri: string; label: string }[] = [
+    { uri: input.rootUri, label: '' },
+  ];
+  for (const entry of rootEntries) {
+    if (entry.isDirectory) dirs.push({ uri: entry.uri, label: entry.name });
+  }
+  for (const { uri: dirUri, label } of dirs) {
+    const entries = await ops
+      .listDir(dirUri)
+      .catch(() => [] as SharedDirEntry[]);
+    const candidates = entries.filter(
+      (entry) => !entry.isDirectory && stripTimestampPrefix(entry.name) !== null,
+    );
+    for (const entry of candidates) {
+      const finalName = stripTimestampPrefix(entry.name) as string;
+      const where = label ? `${label}/${entry.name}` : entry.name;
+      try {
+        // La lista se relee por archivo: otro renombre previo del
+        // mismo directorio puede haber creado ya el final.
+        const current = await ops
+          .listDir(dirUri)
+          .catch(() => [] as SharedDirEntry[]);
+        const existing = findFileByName(current, finalName);
+        if (existing) {
+          const size =
+            existing.size > 0
+              ? existing.size
+              : await ops.fileSize(existing.uri).catch(() => 0);
+          if (size > 0 && size === entry.size) {
+            await ops.deleteUri(entry.uri);
+            counts.deduped += 1;
+          } else {
+            counts.conflicts += 1;
+          }
+          continue;
+        }
+        // El move a la carpeta conserva el nombre del origen, así
+        // que el temporal ya debe llamarse como el final.
+        const stagingUri = `${input.stagingDirUri}/${finalName}`;
+        await ops.copyToFile(entry.uri, stagingUri, { overwrite: true });
+        try {
+          await ops.moveIntoDir(stagingUri, dirUri, { overwrite: false });
+        } catch (err) {
+          await ops.deleteUri(stagingUri).catch(() => undefined);
+          throw err;
+        }
+        const after = await ops.listDir(dirUri);
+        const placed = findFileByName(after, finalName);
+        if (!placed || placed.size <= 0 || placed.size !== entry.size) {
+          if (placed) await ops.deleteUri(placed.uri).catch(() => undefined);
+          throw new Error('copia sin verificar');
+        }
+        await ops.deleteUri(entry.uri).catch(() => undefined);
+        counts.renamed += 1;
+      } catch {
+        counts.failed += 1;
+        counts.failures.push(where);
       }
     }
   }

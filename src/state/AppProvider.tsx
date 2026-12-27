@@ -38,7 +38,7 @@ import {
   type Manifest,
 } from '../services/manifestCore';
 import { readLyrics, scanLibrary } from '../services/library';
-import { runSharedMigration } from '../services/sharedLibrary';
+import { runSharedMigration, runSharedTimestampRepair } from '../services/sharedLibrary';
 import { checkServer } from '../services/spoApi';
 import Constants, { AppOwnership, ExecutionEnvironment } from 'expo-constants';
 import { getCoverUri } from '../services/cover';
@@ -264,6 +264,13 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
         !isTV
       ) {
         await runSharedMigration(settings.musicDirUri).catch(() => undefined);
+        // Archivos que una descarga vieja dejó con el nombre del
+        // staging (<timestamp>-<final>): se renombran al final
+        // correcto antes de escanear, para que la biblioteca lea
+        // bien artista/título y Cuidado no los marque faltantes.
+        await runSharedTimestampRepair(settings.musicDirUri).catch(
+          () => undefined,
+        );
       }
       const result = await scanLibrary(settings.musicDirUri, manifestRef.current);
       // Identidad estable: favoritos/estadísticas/offset que vivían

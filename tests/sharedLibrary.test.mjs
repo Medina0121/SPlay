@@ -8,8 +8,10 @@ import {
   kindOfFileName,
   migrateInternalToShared,
   placeSharedFile,
+  repairTimestampedSharedFiles,
   safEntryName,
   shouldUseSharedFolder,
+  stripTimestampPrefix,
 } from '../src/services/sharedLibraryCore.ts';
 
 // FS falso: nodos por URI. Dirs guardan hijos por nombre.
@@ -17,6 +19,7 @@ const createFakeFs = () => {
   const nodes = new Map();
   const failMoveNames = new Set();
   const failCopyNames = new Set();
+  const failRenameNames = new Set();
 
   const parentUri = (uri) => {
     const i = uri.lastIndexOf('/');
@@ -100,6 +103,20 @@ const createFakeFs = () => {
       if (existing) nodes.delete(existing.uri);
       file(parentUri(toFileUri), name, src.size);
     },
+    renameFile: async (fileUri, newName) => {
+      const src = nodes.get(fileUri);
+      if (!src || src.isDirectory) throw new Error('sin origen');
+      if (failRenameNames.has(src.name)) throw new Error('renombre roto');
+      if (src.name === newName) return fileUri;
+      const parent = nodes.get(parentUri(fileUri));
+      if (!parent || !parent.isDirectory) throw new Error('sin padre');
+      const existing = parent.children.get(newName);
+      if (existing) nodes.delete(existing.uri);
+      const uri = file(parentUri(fileUri), newName, src.size);
+      nodes.delete(fileUri);
+      parent.children.delete(src.name);
+      return uri;
+    },
     deleteUri: async (uri) => {
       const node = nodes.get(uri);
       if (!node) return;
@@ -109,15 +126,16 @@ const createFakeFs = () => {
     fileSize: async (uri) => nodes.get(uri)?.size ?? 0,
   });
 
-  return { nodes, dir, file, ops, failMoveNames, failCopyNames };
+  return { nodes, dir, file, ops, failMoveNames, failCopyNames, failRenameNames };
 };
 
 const setup = () => {
   const fs = createFakeFs();
   const root = fs.dir(null, 'saf://musica');
   const stagingDir = fs.dir(null, 'file:///cache/splay-import');
+  const repairDir = fs.dir(null, 'file:///cache/splay-repair');
   const backupRoot = fs.dir(null, 'file:///privado/splay-biblioteca');
-  return { fs, ops: fs.ops(), root, stagingDir, backupRoot };
+  return { fs, ops: fs.ops(), root, stagingDir, repairDir, backupRoot };
 };
 
 test('decisión: solo celular Android con carpeta elegida', () => {
@@ -463,4 +481,265 @@ test('kindOfFileName: audio, letra y resto', () => {
   assert.equal(kindOfFileName('A.lyrics.txt'), 'plain');
   assert.equal(kindOfFileName('A.jpg'), 'other');
   assert.equal(kindOfFileName('A.mp3.bak-1'), 'other');
+});
+
+test('place: staging con timestamp queda con el nombre final', async () => {
+  const { fs, ops, root, stagingDir, backupRoot } = setup();
+  const staging = fs.file(
+    stagingDir,
+    '1798397758051-Carlos Pérez - Las Manos Quietas (85 Versión).mp3',
+    3728975,
+  );
+  const out = await placeSharedFile(ops, {
+    rootUri: root,
+    folder: 'Prueba de chillonas',
+    stagingUri: staging,
+    stagingSize: 3728975,
+    fileName: 'Carlos Pérez - Las Manos Quietas (85 Versión).mp3',
+    replace: false,
+    backupDirUri: backupRoot,
+  });
+  assert.equal(out.status, 'imported');
+  const playlist = fs.nodes.get(`${root}/Prueba de chillonas`);
+  assert.equal(
+    playlist.children.get('Carlos Pérez - Las Manos Quietas (85 Versión).mp3')
+      ?.size,
+    3728975,
+  );
+  assert.equal(
+    playlist.children.has(
+      '1798397758051-Carlos Pérez - Las Manos Quietas (85 Versión).mp3',
+    ),
+    false,
+  );
+  assert.equal(fs.nodes.has(staging), false);
+});
+
+test('place: staging con timestamp y reemplazo respalda el anterior', async () => {
+  const { fs, ops, root, stagingDir, backupRoot } = setup();
+  const dir = fs.dir(root, 'Prueba de chillonas');
+  fs.file(dir, 'Martin Garrix - Animals.mp3', 111);
+  const staging = fs.file(
+    stagingDir,
+    '1798397769590-Martin Garrix - Animals.mp3',
+    4990430,
+  );
+  const out = await placeSharedFile(ops, {
+    rootUri: root,
+    folder: 'Prueba de chillonas',
+    stagingUri: staging,
+    stagingSize: 4990430,
+    fileName: 'Martin Garrix - Animals.mp3',
+    replace: true,
+    backupDirUri: backupRoot,
+  });
+  assert.equal(out.status, 'replaced');
+  assert.equal(
+    fs.nodes.get(`${dir}/Martin Garrix - Animals.mp3`).size,
+    4990430,
+  );
+  const backups = [...fs.nodes.get(backupRoot).children.values()];
+  assert.equal(backups.length, 1);
+  const kept = [...fs.nodes.get(backups[0].uri).children.values()];
+  assert.deepEqual(
+    kept.map((k) => [k.name, k.size]),
+    [['Martin Garrix - Animals.mp3', 111]],
+  );
+});
+
+test('place: si el renombrado falla, no se toca el destino', async () => {
+  const { fs, ops, root, stagingDir, backupRoot } = setup();
+  const dir = fs.dir(root, 'Prueba de chillonas');
+  fs.file(dir, 'Martin Garrix - Animals.mp3', 111);
+  const staging = fs.file(
+    stagingDir,
+    '1798397769590-Martin Garrix - Animals.mp3',
+    4990430,
+  );
+  fs.failRenameNames.add('1798397769590-Martin Garrix - Animals.mp3');
+  await assert.rejects(
+    placeSharedFile(ops, {
+      rootUri: root,
+      folder: 'Prueba de chillonas',
+      stagingUri: staging,
+      stagingSize: 4990430,
+      fileName: 'Martin Garrix - Animals.mp3',
+      replace: true,
+      backupDirUri: backupRoot,
+    }),
+  );
+  assert.equal(
+    fs.nodes.get(`${dir}/Martin Garrix - Animals.mp3`).size,
+    111,
+  );
+  assert.equal(fs.nodes.has(staging), true);
+});
+
+test('stripTimestampPrefix: solo prefijo de milisegundos en audio o letra', () => {
+  assert.equal(
+    stripTimestampPrefix(
+      '1798397758051-Carlos Pérez - Las Manos Quietas (85 Versión).mp3',
+    ),
+    'Carlos Pérez - Las Manos Quietas (85 Versión).mp3',
+  );
+  assert.equal(
+    stripTimestampPrefix('1798397758051-Carlos Pérez - Las Manos Quietas (85 Versión).lrc'),
+    'Carlos Pérez - Las Manos Quietas (85 Versión).lrc',
+  );
+  assert.equal(stripTimestampPrefix('Martin Garrix - Animals.mp3'), null);
+  assert.equal(stripTimestampPrefix('123-A.mp3'), null);
+  assert.equal(stripTimestampPrefix('1798397758051-Portada.jpg'), null);
+  assert.equal(stripTimestampPrefix('1798397758051-.mp3'), null);
+});
+
+test('repair: renombra audio y letra con timestamp y los deja asociados', async () => {
+  const { fs, ops, root, repairDir } = setup();
+  const dir = fs.dir(root, 'Prueba de chillonas');
+  fs.file(
+    dir,
+    '1798397758051-Carlos Pérez - Las Manos Quietas (85 Versión).mp3',
+    3728975,
+  );
+  fs.file(
+    dir,
+    '1798397758051-Carlos Pérez - Las Manos Quietas (85 Versión).lrc',
+    1200,
+  );
+  fs.file(dir, 'Martin Garrix - Animals.mp3', 4990430);
+  const counts = await repairTimestampedSharedFiles(ops, {
+    rootUri: root,
+    stagingDirUri: repairDir,
+  });
+  assert.deepEqual(counts, {
+    renamed: 2,
+    deduped: 0,
+    conflicts: 0,
+    failed: 0,
+    failures: [],
+  });
+  const names = [...fs.nodes.get(dir).children.keys()].sort();
+  assert.deepEqual(names, [
+    'Carlos Pérez - Las Manos Quietas (85 Versión).lrc',
+    'Carlos Pérez - Las Manos Quietas (85 Versión).mp3',
+    'Martin Garrix - Animals.mp3',
+  ]);
+  assert.equal(
+    fs.nodes.get(`${dir}/Carlos Pérez - Las Manos Quietas (85 Versión).mp3`)
+      .size,
+    3728975,
+  );
+  assert.equal(
+    fs.nodes.get(`${dir}/Carlos Pérez - Las Manos Quietas (85 Versión).lrc`)
+      .size,
+    1200,
+  );
+  // Misma base: el escaneo asocia la letra con el audio.
+  const base = (n) => n.slice(0, n.lastIndexOf('.'));
+  assert.equal(
+    base('Carlos Pérez - Las Manos Quietas (85 Versión).mp3'),
+    base('Carlos Pérez - Las Manos Quietas (85 Versión).lrc'),
+  );
+});
+
+test('repair: final existente con mismo tamaño es duplicado y se borra', async () => {
+  const { fs, ops, root, repairDir } = setup();
+  const dir = fs.dir(root, 'Prueba de chillonas');
+  fs.file(dir, 'Martin Garrix - Animals.mp3', 4990430);
+  fs.file(dir, '1798397769590-Martin Garrix - Animals.mp3', 4990430);
+  const counts = await repairTimestampedSharedFiles(ops, {
+    rootUri: root,
+    stagingDirUri: repairDir,
+  });
+  assert.deepEqual(counts, {
+    renamed: 0,
+    deduped: 1,
+    conflicts: 0,
+    failed: 0,
+    failures: [],
+  });
+  assert.equal(
+    fs.nodes.get(`${dir}/Martin Garrix - Animals.mp3`).size,
+    4990430,
+  );
+  assert.equal(
+    fs.nodes.get(dir).children.has('1798397769590-Martin Garrix - Animals.mp3'),
+    false,
+  );
+});
+
+test('repair: final existente con otro tamaño es conflicto y se dejan los dos', async () => {
+  const { fs, ops, root, repairDir } = setup();
+  const dir = fs.dir(root, 'Prueba de chillonas');
+  fs.file(dir, 'Martin Garrix - Animals.mp3', 111);
+  fs.file(dir, '1798397769590-Martin Garrix - Animals.mp3', 4990430);
+  const counts = await repairTimestampedSharedFiles(ops, {
+    rootUri: root,
+    stagingDirUri: repairDir,
+  });
+  assert.deepEqual(counts, {
+    renamed: 0,
+    deduped: 0,
+    conflicts: 1,
+    failed: 0,
+    failures: [],
+  });
+  assert.equal(
+    fs.nodes.get(`${dir}/Martin Garrix - Animals.mp3`).size,
+    111,
+  );
+  assert.equal(
+    fs.nodes.get(`${dir}/1798397769590-Martin Garrix - Animals.mp3`).size,
+    4990430,
+  );
+});
+
+test('repair: un fallo no tumba el resto y el original queda', async () => {
+  const { fs, ops, root, repairDir } = setup();
+  const dir = fs.dir(root, 'Prueba de chillonas');
+  fs.file(dir, '1798397769590-Martin Garrix - Animals.mp3', 4990430);
+  fs.file(
+    dir,
+    '1798397758051-Carlos Pérez - Las Manos Quietas (85 Versión).mp3',
+    3728975,
+  );
+  fs.failMoveNames.add('Martin Garrix - Animals.mp3');
+  const counts = await repairTimestampedSharedFiles(ops, {
+    rootUri: root,
+    stagingDirUri: repairDir,
+  });
+  assert.equal(counts.renamed, 1);
+  assert.equal(counts.failed, 1);
+  assert.deepEqual(counts.failures, [
+    'Prueba de chillonas/1798397769590-Martin Garrix - Animals.mp3',
+  ]);
+  assert.equal(
+    fs.nodes.get(`${dir}/1798397769590-Martin Garrix - Animals.mp3`).size,
+    4990430,
+  );
+  assert.equal(
+    fs.nodes.get(`${dir}/Carlos Pérez - Las Manos Quietas (85 Versión).mp3`)
+      .size,
+    3728975,
+  );
+});
+
+test('repair: sin archivos con timestamp no hace nada', async () => {
+  const { fs, ops, root, repairDir } = setup();
+  const dir = fs.dir(root, 'Prueba de chillonas');
+  fs.file(dir, 'Martin Garrix - Animals.mp3', 4990430);
+  fs.file(dir, 'Vieja.mp3.bak-123', 30);
+  fs.file(dir, 'Portada.jpg', 50);
+  fs.file(dir, '1798397758051-Portada.jpg', 60);
+  const counts = await repairTimestampedSharedFiles(ops, {
+    rootUri: root,
+    stagingDirUri: repairDir,
+  });
+  assert.deepEqual(counts, {
+    renamed: 0,
+    deduped: 0,
+    conflicts: 0,
+    failed: 0,
+    failures: [],
+  });
+  assert.equal(fs.nodes.get(dir).children.size, 4);
 });
