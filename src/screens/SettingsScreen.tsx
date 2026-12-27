@@ -102,9 +102,11 @@ export const SettingsScreen = (): React.JSX.Element => {
           ? 'El servidor respondió, pero falta el código de acceso o no es correcto. Se escribe abajo.'
           : ops.serverMode === 'offline'
             ? 'Sin conexión con el servidor. Se revisa la conexión y se reintenta.'
-          : ops.serverMode === 'unpaired'
-            ? 'Sin emparejar todavía.'
-            : 'Comprobando el servidor…';
+            : ops.serverMode === 'error'
+              ? 'El servidor de casa respondió con un error. Se espera un rato y se reintenta.'
+              : ops.serverMode === 'unpaired'
+                ? 'Sin emparejar todavía.'
+                : 'Comprobando el servidor…';
 
   return (
     <ScrollView style={styles.root} contentContainerStyle={styles.content}>

@@ -134,7 +134,9 @@ export const ActivityScreen = (): React.JSX.Element => {
             ? 'El servidor respondió, pero falta el código de acceso o no es correcto. Se escribe en Ajustes, Descargas.'
             : ops.serverMode === 'offline'
               ? 'Sin conexión con el servicio de descargas. Se revisa la conexión y se reintenta.'
-            : 'Buscando el servicio de descargas…';
+              : ops.serverMode === 'error'
+                ? 'El servidor de casa respondió con un error. Se espera un rato y se reintenta.'
+                : 'Buscando el servicio de descargas…';
 
   const activeWaiting = active !== null && isWaitingPhase(active.phase);
   const activeNextAttemptAt =

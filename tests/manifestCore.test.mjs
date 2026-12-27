@@ -40,6 +40,8 @@ import {
   remapIdList,
   remapStatMap,
   humanError,
+  normalizeErrorCode,
+  failureDetail,
   sanitizeActiveOperation,
   serverModeForProbe,
   formatLocalTime,
@@ -261,6 +263,47 @@ test('401 es código rechazado, no sin conexión', () => {
   assert.equal(serverModeForProbe(403, false), 'unauthorized');
   assert.equal(serverModeForProbe(200, true), 'legacy');
   assert.equal(serverModeForProbe(null, false), 'offline');
+  // Hubo respuesta HTTP: es error del servidor, no la conexión.
+  assert.equal(serverModeForProbe(429, false), 'error');
+  assert.equal(serverModeForProbe(500, false), 'error');
+  assert.equal(serverModeForProbe(0, false), 'offline');
+});
+
+test('códigos del servidor en mayúsculas se traducen, nunca a sin conexión', () => {
+  // Evidencia 27 dic: link malo rechazado al instante por el
+  // preflight y la app pintó «Sin conexión» con el servidor verde.
+  assert.equal(normalizeErrorCode('INVALID_URL'), 'invalid-url');
+  assert.equal(normalizeErrorCode('PLAYLIST_NOT_FOUND'), 'playlist-not-found');
+  assert.equal(normalizeErrorCode('UNSUPPORTED_SPOTIFY_TYPE'), 'unsupported-type');
+  assert.equal(normalizeErrorCode('RATE_LIMITED'), 'rate-limited');
+  assert.equal(normalizeErrorCode('AUTH_RATE_LIMITED'), 'rate-limited');
+  assert.equal(normalizeErrorCode('UNAUTHORIZED'), 'unauthorized');
+  assert.equal(normalizeErrorCode('PLAYLIST_EMPTY'), 'playlist-empty');
+  assert.equal(normalizeErrorCode('PLAYLIST_TOO_LARGE'), 'too-large');
+  assert.equal(normalizeErrorCode('DISK_SPACE_LOW'), 'disk-full');
+  assert.equal(normalizeErrorCode('JOB_NOT_FOUND'), 'job-not-found');
+  assert.equal(normalizeErrorCode('JOB_CANCELLED'), 'cancelled');
+  assert.equal(normalizeErrorCode('METADATA_PATHFINDER_429'), 'rate-limited');
+  assert.equal(normalizeErrorCode('METADATA_EMBED_FAILED'), 'metadata-failed');
+  assert.equal(normalizeErrorCode('DEEZER_AUTH'), 'deezer-auth');
+  assert.equal(normalizeErrorCode('DEEMIX_DOWN'), 'backup-source-failed');
+  assert.equal(normalizeErrorCode('SOUNDCLOUD_DRM'), 'drm');
+  assert.equal(normalizeErrorCode('YTDLP_SABR_ONLY'), 'sabr-only');
+  assert.equal(normalizeErrorCode('YOUTUBE_BOT_CHECK'), 'YOUTUBE_BOT_CHECK');
+  assert.equal(normalizeErrorCode('YOUTUBE_EGRESS_LIMITED'), 'YOUTUBE_EGRESS_LIMITED');
+  // Desconocido del servidor: respondió, no es la conexión.
+  assert.equal(normalizeErrorCode('CODIGO_NUEVO_DEL_SERVIDOR'), 'server-error');
+  // Códigos viejos de la app en historial persistido pasan tal cual.
+  assert.equal(normalizeErrorCode('invalid-url'), 'invalid-url');
+  assert.equal(normalizeErrorCode('offline'), 'offline');
+  assert.equal(normalizeErrorCode(null), 'unknown');
+
+  assert.match(humanError('INVALID_URL'), /link no es válido/);
+  assert.match(humanError('PLAYLIST_NOT_FOUND'), /no existe en Spotify o no es público/);
+  assert.doesNotMatch(humanError('PLAYLIST_NOT_FOUND'), /Sin conexión/);
+  assert.doesNotMatch(humanError('INVALID_URL'), /Sin conexión/);
+  assert.match(failureDetail('DEEZER_AUTH'), /fuente de respaldo/);
+  assert.match(failureDetail('YTDLP_SABR_ONLY'), /formato que por ahora no se puede descargar/);
 });
 
 test('errores humanos y operación saneada', () => {

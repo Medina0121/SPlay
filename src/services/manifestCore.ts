@@ -494,7 +494,7 @@ export const failureRecord = (
 // El bot-check se nombra como lo que es: un bloqueo temporal al
 // servidor de casa, no un problema de la playlist ni de la canción.
 export const failureDetail = (reasonCode: string | null): string => {
-  switch (reasonCode) {
+  switch (normalizeErrorCode(reasonCode)) {
     case YOUTUBE_EGRESS_LIMITED:
       return 'YouTube está limitando esta salida de descarga. No es un problema de la playlist: la operación espera su ventana y reintenta sola.';
     case YOUTUBE_BOT_CHECK:
@@ -508,7 +508,10 @@ export const failureDetail = (reasonCode: string | null): string => {
     case 'rate-limited':
       return 'Se alcanzó el límite de descargas por ahora; se reintenta en un rato.';
     default:
-      return 'El último intento no se completó.';
+      // Cualquier otro código del servidor se explica con el mismo
+      // texto humano de operación, no con un genérico que oculte
+      // la causa (fuente de respaldo, letra, espacio, etc.).
+      return reasonCode ? humanError(reasonCode) : 'El último intento no se completó.';
   }
 };
 
@@ -1167,7 +1170,7 @@ export type OperationStartDecision =
     }
   | {
       allowed: false;
-      reason: 'bot-check' | 'offline' | 'unauthorized' | 'legacy' | 'unpaired';
+      reason: 'bot-check' | 'offline' | 'unauthorized' | 'legacy' | 'unpaired' | 'error';
       retryAt: number | null;
       message: string;
     };
@@ -1570,7 +1573,7 @@ export const operationWaitText = (
 export const operationStartDecision = (input: {
   kind: OperationKind;
   actions: { songId: string; type: RepairActionType }[];
-  mode: 'unknown' | 'v2' | 'legacy' | 'unauthorized' | 'offline' | 'unpaired';
+  mode: 'unknown' | 'v2' | 'legacy' | 'unauthorized' | 'offline' | 'unpaired' | 'error';
   caps: BotCheckCapabilities | null;
   localRetryAt: number | null;
   now: number;
@@ -1597,6 +1600,16 @@ export const operationStartDecision = (input: {
       reason: 'offline',
       retryAt: null,
       message: 'Sin conexión con el servicio de descargas. Se revisa la conexión y se reintenta.',
+    };
+  }
+  if (input.mode === 'error') {
+    // El servidor respondió, pero con error (límite, fallo interno):
+    // no es la conexión de este dispositivo.
+    return {
+      allowed: false,
+      reason: 'error',
+      retryAt: null,
+      message: 'El servidor de casa respondió con un error. Se espera un rato y se reintenta.',
     };
   }
   if (input.mode === 'legacy' && input.kind !== 'download') {
@@ -1683,13 +1696,123 @@ export const formatEta = (etaSec: number | null): string | null => {
   return min === 1 ? 'alrededor de un minuto' : `alrededor de ${min} minutos`;
 };
 
+// El servidor spo nombra sus errores en MAYÚSCULAS_CON_GUION_BAJO
+// (INVALID_URL, PLAYLIST_NOT_FOUND, RATE_LIMITED…) y la app, en
+// minúsculas-con-guion. Sin traducir, un 400 del preflight caía en
+// el mensaje genérico de «sin conexión» con el servidor en verde
+// (27 dic). Aquí se normaliza TODO código conocido del servidor a
+// un código estable de la app; los códigos viejos ya guardados en
+// historial/manifiesto pasan tal cual. Un código desconocido del
+// servidor es 'server-error', jamás 'offline': offline solo cuando
+// de verdad no hubo respuesta.
+const SERVER_ERROR_CODE_MAP: Record<string, string> = {
+  UNAUTHORIZED: 'unauthorized',
+  AUTH_RATE_LIMITED: 'rate-limited',
+  RATE_LIMITED: 'rate-limited',
+  DEEZER_RATE_LIMITED: 'rate-limited',
+  SOUNDCLOUD_RATE_LIMITED: 'rate-limited',
+  LYRICS_RATE_LIMITED: 'rate-limited',
+  METADATA_PATHFINDER_429: 'rate-limited',
+  INVALID_URL: 'invalid-url',
+  INVALID_SPOTIFY_URL: 'invalid-url',
+  UNSUPPORTED_SPOTIFY_TYPE: 'unsupported-type',
+  PLAYLIST_NOT_FOUND: 'playlist-not-found',
+  PLAYLIST_EMPTY: 'playlist-empty',
+  PLAYLIST_TOO_LARGE: 'too-large',
+  JOB_TOO_LARGE: 'too-large',
+  ACTIONS_TOO_MANY: 'too-large',
+  KNOWN_TRACKS_TOO_MANY: 'too-large',
+  BODY_TOO_LARGE: 'too-large',
+  DISK_SPACE_LOW: 'disk-full',
+  INVALID_BODY: 'bad-request',
+  INVALID_JSON: 'bad-request',
+  INVALID_OPERATION: 'bad-request',
+  INVALID_ACTIONS: 'bad-request',
+  INVALID_KNOWN_TRACKS: 'bad-request',
+  INVALID_OPTIONS: 'bad-request',
+  INVALID_CLIENT_OPERATION_ID: 'bad-request',
+  UNSUPPORTED_API_VERSION: 'bad-request',
+  IDEMPOTENCY_KEY_REUSED: 'bad-request',
+  JOB_NOT_FOUND: 'job-not-found',
+  FILE_NOT_FOUND: 'job-not-found',
+  JOB_ALREADY_FINISHED: 'job-state',
+  JOB_NOT_FINISHED: 'job-state',
+  JOB_CANCELLED: 'cancelled',
+  JOB_TIMEOUT: 'timeout',
+  JOB_ABORTED: 'interrupted',
+  PROCESS_TIMEOUT: 'timeout',
+  TRACK_SEARCH_TIMEOUT: 'timeout',
+  COVER_TIMEOUT: 'timeout',
+  JOB_FAILED: 'download-failed',
+  OPERATION_FAILED: 'download-failed',
+  DOWNLOAD_FAILED: 'download-failed',
+  TRACK_DOWNLOAD_FAILED: 'download-failed',
+  ALL_SOURCES_FAILED: 'download-failed',
+  DEEZER_AUTH: 'deezer-auth',
+  DEEZER_NOT_READABLE: 'not-found',
+  DEEZER_NO_MATCH: 'not-found',
+  SOUNDCLOUD_NO_MATCH: 'not-found',
+  SOUNDCLOUD_DRM: 'drm',
+  YOUTUBE_NO_MATCH: 'not-found',
+  YTDLP_NO_MATCH: 'not-found',
+  YTDLP_SABR_ONLY: 'sabr-only',
+  LYRICS_NOT_FOUND: 'lyrics-missing',
+  LYRICS_PLAIN_ONLY: 'lyrics-missing',
+  LYRICS_FETCH_FAILED: 'lyrics-missing',
+};
+
+export const normalizeErrorCode = (
+  code: string | null | undefined,
+): string => {
+  if (!code) return 'unknown';
+  const mapped = SERVER_ERROR_CODE_MAP[code];
+  if (mapped) return mapped;
+  // Códigos que la app ya usa tal cual (espera de YouTube, parcial).
+  if (
+    code === YOUTUBE_BOT_CHECK ||
+    code === YOUTUBE_EGRESS_LIMITED ||
+    code === 'OPERATION_PARTIAL'
+  ) {
+    return code;
+  }
+  if (code.startsWith('METADATA_') || code.startsWith('SPOTDL_')) {
+    return 'metadata-failed';
+  }
+  if (code === 'SPOTIFY_CLIENT_TOKEN_FAILED') return 'metadata-failed';
+  if (
+    code.startsWith('DEEZER_') ||
+    code === 'DEEMIX_DOWN' ||
+    code.startsWith('SOUNDCLOUD_')
+  ) {
+    return 'backup-source-failed';
+  }
+  if (
+    code.startsWith('YOUTUBE_PROXY_') ||
+    code.startsWith('PO_TOKEN_') ||
+    code === 'FFMPEG_UNAVAILABLE' ||
+    code === 'FFPROBE_UNAVAILABLE' ||
+    code === 'PYTHON_NOT_FOUND' ||
+    code === 'CONFIG_NOT_FOUND' ||
+    code === 'INVALID_CONFIG'
+  ) {
+    return 'server-config';
+  }
+  // Código del servidor que esta versión no conoce: el servidor
+  // respondió, así que no es un problema de conexión.
+  if (/^[A-Z][A-Z0-9_]*$/.test(code)) return 'server-error';
+  // Código propio de la app (actual o de historial viejo).
+  return code;
+};
+
 // errorCode del servidor/operación -> texto humano con acción.
 // Nunca se muestra el código crudo como explicación.
 // Un 401/403 no es "sin conexión": el servidor respondió y rechazó
 // el código. Pasa al probar en Expo Go, cuyo almacenamiento es otro
 // que el del APK: puede migrar la dirección sin el código guardado
 // en la app instalada. La UI debe pedir el código, no culpar la red.
-export type ServerProbeMode = 'legacy' | 'unauthorized' | 'offline';
+// Igual con cualquier otro status: si hubo respuesta HTTP, el modo
+// es 'error', no 'offline'.
+export type ServerProbeMode = 'legacy' | 'unauthorized' | 'offline' | 'error';
 export const serverModeForProbe = (
   status: number | null,
   online: boolean,
@@ -1698,10 +1821,12 @@ export const serverModeForProbe = (
     ? 'unauthorized'
     : online
       ? 'legacy'
-      : 'offline';
+      : status !== null && status > 0
+        ? 'error'
+        : 'offline';
 
 export const humanError = (errorCode: string | null): string => {
-  switch (errorCode) {
+  switch (normalizeErrorCode(errorCode)) {
     case 'unauthorized':
     case 'access-code':
       return 'El código de acceso no es correcto. Se revisa en Ajustes, Descargas.';
@@ -1730,6 +1855,44 @@ export const humanError = (errorCode: string | null): string => {
       return 'Se descargó, pero no se pudo guardar en la biblioteca. Se reintenta sin perder lo anterior.';
     case 'server-old':
       return 'El servidor de casa aún no admite revisión de playlists. La descarga clásica sigue disponible.';
+    case 'playlist-not-found':
+      return 'Esa playlist o álbum no existe en Spotify o no es público. Se revisa el link y se pega otro.';
+    case 'unsupported-type':
+      return 'Ese link no es de playlist, álbum o canción. Se pega uno de esos tres.';
+    case 'playlist-empty':
+      return 'Esa playlist no tiene canciones para descargar.';
+    case 'too-large':
+      return 'Es demasiado para una sola descarga. Se prueba con una playlist más chica.';
+    case 'disk-full':
+      return 'El servidor de casa se quedó sin espacio para guardar la descarga. Se libera espacio y se reintenta.';
+    case 'bad-request':
+      return 'El servidor de casa rechazó la petición. Se reintenta; si se repite, conviene actualizar la app y el servidor.';
+    case 'job-not-found':
+      return 'Esa operación ya no está en el servidor de casa. Se puede pedir de nuevo desde la playlist.';
+    case 'job-state':
+      return 'Esa operación ya cambió de estado en el servidor de casa. Se revisa en Actividad.';
+    case 'timeout':
+      return 'La operación tardó demasiado y se detuvo. Se reintenta en un rato.';
+    case 'interrupted':
+      return 'La operación quedó interrumpida antes de terminar. Se puede reintentar desde la playlist.';
+    case 'download-failed':
+      return 'No se pudo descargar. El detalle por canción está en Cuidado y se puede reintentar.';
+    case 'metadata-failed':
+      return 'No se pudo leer la lista de canciones en Spotify. Se reintenta en unos minutos.';
+    case 'deezer-auth':
+      return 'La fuente de respaldo necesita renovar su acceso en el servidor de casa. Mientras tanto, las demás fuentes siguen trabajando.';
+    case 'backup-source-failed':
+      return 'La fuente de respaldo no pudo entregar esa canción. Se reintenta más tarde desde Cuidado.';
+    case 'drm':
+      return 'Esa canción está protegida en la fuente de respaldo y no se puede bajar de ahí.';
+    case 'sabr-only':
+      return 'YouTube solo ofrece esa canción en un formato que por ahora no se puede descargar. Se reintenta más tarde desde Cuidado.';
+    case 'lyrics-missing':
+      return 'No se encontró una letra confiable para esa canción. Se vuelve a buscar más adelante.';
+    case 'server-config':
+      return 'El servidor de casa necesita un ajuste para completar esto. La biblioteca local sigue funcionando.';
+    case 'server-error':
+      return 'El servidor de casa respondió con un error. Se reintenta en unos minutos.';
     default:
       return 'No se pudo completar. Se reintenta en unos minutos.';
   }

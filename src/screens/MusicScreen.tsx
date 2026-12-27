@@ -504,7 +504,7 @@ export const MusicScreen = ({
         </Text>
       </View>
 
-      {!settings.musicDirUri && totalTracks === 0 ? (
+      {!settings.musicDirUri && totalTracks === 0 && !scanning ? (
         <View style={styles.empty}>
           <Ionicons name="albums-outline" size={44} color={colors.accent} />
           <Text style={styles.emptyTitle} accessibilityRole="header">
