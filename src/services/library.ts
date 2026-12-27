@@ -1,9 +1,11 @@
 // Biblioteca local sin duplicar. Tres fuentes, una sola lista:
 //  1) Carpeta elegida por la persona (SAF): la que ya usa spo en
-//     Termux, con subcarpetas = playlists viejas.
+//     Termux, con subcarpetas = playlists viejas. En celular
+//     Android, las descargas nuevas del servidor también van ahí.
 //  2) Biblioteca interna de la app: subcarpeta por playlist
 //     descargada/vinculada, sin pedir permisos de carpeta. Es el
-//     destino normal para Valy: descargar y listo.
+//     destino cuando no hay carpeta elegida (o en TV), y lo que ya
+//     se descargó ahí se migra a la carpeta elegida al escanear.
 //  3) Descargas sueltas legadas (carpeta plana anterior).
 //
 // Una playlist puede vivir en 1+2 a la vez (vincular una carpeta

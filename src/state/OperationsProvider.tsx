@@ -599,6 +599,7 @@ export const OperationsProvider = ({
             job,
             {
               folder,
+              sharedMusicDirUri: current.settings.musicDirUri,
               replaceSongIds: new Set(
                 job.tracks
                   .filter((t) => t.action === 'replace-audio' && t.songId)

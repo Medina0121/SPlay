@@ -118,11 +118,10 @@ export const SettingsScreen = (): React.JSX.Element => {
       </Text>
       <Text style={styles.help}>
         {app.totalTracks} {app.totalTracks === 1 ? 'canción' : 'canciones'},{' '}
-        {app.withLyrics} con letra sincronizada. Las descargas se guardan dentro
-        de la app, en su playlist, sin elegir carpetas.
+        {app.withLyrics} con letra sincronizada.{' '}
         {app.settings.musicDirUri
-          ? ' Además se lee la carpeta elegida, sin copiar archivos.'
-          : ' La carpeta externa es opcional, para música que ya existe fuera de la app.'}
+          ? 'Las descargas nuevas se guardan en la carpeta elegida, en su playlist, y se ven en el gestor de archivos. Además se lee la carpeta elegida, sin copiar archivos.'
+          : 'Las descargas se guardan dentro de la app, en su playlist, sin elegir carpetas. La carpeta externa es opcional, para música que ya existe fuera de la app.'}
       </Text>
       {app.folderError ? <Text style={styles.error}>{app.folderError}</Text> : null}
       <View style={styles.row}>

@@ -11,6 +11,8 @@ import React, {
   useRef,
   useState,
 } from 'react';
+import { Platform } from 'react-native';
+import { isTV } from '../theme';
 import {
   setAudioModeAsync,
   useAudioPlayer,
@@ -36,6 +38,7 @@ import {
   type Manifest,
 } from '../services/manifestCore';
 import { readLyrics, scanLibrary } from '../services/library';
+import { runSharedMigration } from '../services/sharedLibrary';
 import { checkServer } from '../services/spoApi';
 import Constants, { AppOwnership, ExecutionEnvironment } from 'expo-constants';
 import { getCoverUri } from '../services/cover';
@@ -251,6 +254,17 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
     scannedForRef.current = settings.musicDirUri;
     const timer = setTimeout(() => setScanning(true), 0);
     try {
+      // Lo ya descargado en privado se mueve a la carpeta elegida
+      // antes de escanear, solo en celular Android. Idempotente: con
+      // la interna vacía no hace nada. Si algo falla, la biblioteca
+      // se escanea igual con lo que haya.
+      if (
+        settings.musicDirUri &&
+        Platform.OS === 'android' &&
+        !isTV
+      ) {
+        await runSharedMigration(settings.musicDirUri).catch(() => undefined);
+      }
       const result = await scanLibrary(settings.musicDirUri, manifestRef.current);
       // Identidad estable: favoritos/estadísticas/offset que vivían
       // bajo el id por URI pasan a la clave por canción, una vez por

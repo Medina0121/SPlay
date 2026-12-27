@@ -25,11 +25,13 @@
 // downloading|done|failed, con nextAttemptAt/egressId y
 // errorCode YOUTUBE_EGRESS_LIMITED. Esperar no es fallar.
 // Servidor viejo sin capabilities = descarga clásica.
-// Al terminar, la app importa a la subcarpeta interna de la
-// playlist con staging verificado y respaldo al reemplazar.
+// Al terminar, la app importa a la subcarpeta de la playlist con
+// staging verificado y respaldo al reemplazar: a la carpeta
+// compartida elegida en celular Android, y a la interna en el resto.
 
 import { Directory, File, Paths } from 'expo-file-system';
 import { deleteAsync, getInfoAsync } from 'expo-file-system/legacy';
+import { Platform } from 'react-native';
 import type { JobCollection, JobDetail, JobTrack } from '../types';
 import {
   downloadsDirectory,
@@ -43,6 +45,8 @@ import {
   serverLyricsStateToLocal,
   trackFilesOf,
 } from './manifestCore';
+import { expoSharedFsOps } from './sharedLibrary';
+import { placeSharedFile, shouldUseSharedFolder } from './sharedLibraryCore';
 import type {
   EgressHealth,
   KnownTrackPayload,
@@ -566,7 +570,8 @@ const downloadToTemp = async (
 // ── Importación exacta de una operación v2/clásica ────────────────
 // Cada pista baja a staging, se verifica (tamaño; .lrc parseable;
 // .lyrics.txt no vacío) y solo entonces entra a su destino exacto:
-// la subcarpeta interna de su playlist. Reemplazo (repair /
+// la subcarpeta de su playlist en la carpeta compartida elegida
+// (celular Android) o en la interna. Reemplazo (repair /
 // replace-audio / letra nueva): el archivo anterior se aparta a
 // .bak-<fecha> y si algo falla a mitad se restaura. Nada se pisa
 // sin respaldo y ningún fallo deja la canción peor que antes.
@@ -585,6 +590,9 @@ export type ImportedTrackResult = {
 export type ExactImportOptions = {
   // Carpeta interna destino (playlist). Sin ella, Descargas sueltas.
   folder: string | null;
+  // Carpeta compartida elegida (SAF, Music/Spotify): con ella y en
+  // celular Android, las descargas nuevas van ahí y no a la interna.
+  sharedMusicDirUri?: string | null;
   // songIds (o títulos) cuyo audio debe reemplazar el existente.
   replaceSongIds: Set<string>;
   // Permitir reemplazar letra existente (repair de letra).
@@ -636,15 +644,54 @@ export const importOperationFiles = async (
   accessCode?: string,
 ): Promise<ImportedTrackResult[]> => {
   const results: ImportedTrackResult[] = [];
-  let dir: Directory;
-  if (options.folder) {
-    const root = internalLibraryDirectory();
-    if (!root.exists) root.create({ intermediates: true });
-    dir = internalPlaylistDirectory(options.folder);
-  } else {
-    dir = downloadsDirectory();
+  // Destino: carpeta compartida elegida en celular Android; si no,
+  // la biblioteca interna de siempre (y en TV, siempre la interna).
+  const useShared = shouldUseSharedFolder({
+    os: Platform.OS,
+    isTV: Platform.isTV,
+    musicDirUri: options.sharedMusicDirUri ?? null,
+  });
+  const sharedRootUri = useShared
+    ? (options.sharedMusicDirUri as string).trim()
+    : null;
+  let dir: Directory | null = null;
+  if (!useShared) {
+    if (options.folder) {
+      const root = internalLibraryDirectory();
+      if (!root.exists) root.create({ intermediates: true });
+      dir = internalPlaylistDirectory(options.folder);
+    } else {
+      dir = downloadsDirectory();
+    }
+    if (!dir.exists) dir.create({ intermediates: true });
   }
-  if (!dir.exists) dir.create({ intermediates: true });
+
+  // Coloca staging en destino con respaldo/restauración, en interno
+  // o en compartido según toque. Misma semántica en ambos.
+  const placeFile = async (
+    staging: File,
+    fileName: string,
+    replace: boolean,
+  ): Promise<'imported' | 'replaced' | 'skipped-existing'> => {
+    if (useShared && sharedRootUri) {
+      const backupRoot = options.folder
+        ? internalPlaylistDirectory(options.folder)
+        : downloadsDirectory();
+      if (!backupRoot.exists) backupRoot.create({ intermediates: true });
+      const placed = await placeSharedFile(expoSharedFsOps, {
+        rootUri: sharedRootUri,
+        folder: options.folder,
+        stagingUri: staging.uri,
+        stagingSize: staging.size,
+        fileName,
+        replace,
+        backupDirUri: backupRoot.uri,
+      });
+      return placed.status;
+    }
+    if (!dir) throw new Error('sin destino');
+    return placeWithBackup(staging, dir, fileName, replace);
+  };
 
   for (const track of job.tracks) {
     const base: ImportedTrackResult = {
@@ -696,7 +743,7 @@ export const importOperationFiles = async (
           MAX_AUDIO_BYTES,
           accessCode,
         );
-        audioStatus = await placeWithBackup(staging, dir, fileName, replaceAudio);
+        audioStatus = await placeFile(staging, fileName, replaceAudio);
         placedFileName = fileName;
         if (audioStatus === 'skipped-existing') {
           await deleteAsync(staging.uri, { idempotent: true }).catch(
@@ -733,9 +780,8 @@ export const importOperationFiles = async (
           accessCode,
         );
         if (await verifyLyricsFile(staging, 'lrc')) {
-          const placed = await placeWithBackup(
+          const placed = await placeFile(
             staging,
-            dir,
             lrcName,
             options.replaceLyrics,
           );
@@ -767,7 +813,7 @@ export const importOperationFiles = async (
           accessCode,
         );
         if (await verifyLyricsFile(staging, 'plain')) {
-          await placeWithBackup(staging, dir, plainName, options.replaceLyrics);
+          await placeFile(staging, plainName, options.replaceLyrics);
           plainLyricsFileName = plainName;
           lyricsState = 'plain';
         } else {

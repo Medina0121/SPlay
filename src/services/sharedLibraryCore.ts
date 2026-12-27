@@ -1,0 +1,292 @@
+// Biblioteca compartida: descargas del servidor a la carpeta elegida
+// (SAF) y migración de la biblioteca interna. Núcleo puro: sin
+// imports de React Native ni de Expo, para probarse con node --test.
+//
+// Por qué SAF y no MediaStore: la carpeta ya la eligió la persona y
+// la app ya la lee por SAF; escribir ahí no pide permisos nuevos ni
+// dependencias nuevas. El proveedor de documentos del sistema
+// indexa en MediaStore lo que se crea o mueve por SAF
+// (FileSystemProvider.updateMediaStore -> MediaStore.scanFile), así
+// que el gestor de archivos ve los archivos sin escaneo manual.
+// El destino es la misma subcarpeta por playlist que ya usa la
+// biblioteca real (Music/Spotify/<playlist>/).
+//
+// Reglas:
+//  - Solo celular Android con carpeta elegida (no TV, no iOS).
+//  - Sin carpeta elegida, todo sigue como antes (biblioteca interna).
+//  - Nunca se pisa sin respaldo: al reemplazar, el anterior se copia
+//    a .saf-bak-<fecha>/ dentro de la carpeta privada y se restaura
+//    si la escritura falla. Nada se borra sin verificar antes.
+//  - La migración nunca tira la corrida por un archivo: junta
+//    fallos y sigue con el resto.
+
+import { sanitizeFolderName } from './manifestCore.ts';
+
+export type SharedDirEntry = {
+  uri: string;
+  name: string;
+  isDirectory: boolean;
+  size: number;
+};
+
+// Operaciones mínimas sobre archivos, inyectadas para probar sin
+// Expo. Las URIs pueden ser file:// (privado) o content:// (SAF);
+// la implementación real usa la API nueva de expo-file-system, cuyo
+// copy/move nativo sí admite destinos SAF (la legacy no: su
+// copyAsync trata el destino como ruta de archivo).
+export type SharedFsOps = {
+  listDir(dirUri: string): Promise<SharedDirEntry[]>;
+  makeDir(parentUri: string, name: string): Promise<string>;
+  copyIntoDir(
+    fromFileUri: string,
+    toDirUri: string,
+    opts?: { overwrite?: boolean },
+  ): Promise<void>;
+  moveIntoDir(
+    fromFileUri: string,
+    toDirUri: string,
+    opts?: { overwrite?: boolean },
+  ): Promise<void>;
+  copyToFile(
+    fromFileUri: string,
+    toFileUri: string,
+    opts?: { overwrite?: boolean },
+  ): Promise<void>;
+  deleteUri(uri: string): Promise<void>;
+  fileSize(uri: string): Promise<number>;
+};
+
+// Solo celular Android con carpeta elegida. La TV no descarga al
+// almacenamiento compartido igual, y en iOS no hay SAF.
+export const shouldUseSharedFolder = (input: {
+  os: string;
+  isTV: boolean;
+  musicDirUri: string | null | undefined;
+}): boolean =>
+  input.os === 'android' &&
+  !input.isTV &&
+  Boolean(input.musicDirUri?.trim());
+
+// Nombre visible desde una URI SAF: último segmento decodificado.
+// (Igual que nameFromUri en library.ts; aquí sin imports de Expo.
+// Para URIs file:// no se usa: ahí el nombre ya viene bien.)
+export const safEntryName = (uri: string): string => {
+  let decoded = uri;
+  try {
+    decoded = decodeURIComponent(uri);
+  } catch {
+    // Nombre con % suelto: se usa tal cual.
+  }
+  const tail = decoded.split('/').filter(Boolean).pop() ?? decoded;
+  return tail.includes(':') ? (tail.split(':').pop() ?? tail) : tail;
+};
+
+const sameName = (a: string, b: string): boolean =>
+  a.toLowerCase() === b.toLowerCase();
+
+const findFileByName = (
+  entries: SharedDirEntry[],
+  fileName: string,
+): SharedDirEntry | null =>
+  entries.find((e) => !e.isDirectory && sameName(e.name, fileName)) ?? null;
+
+const findDirByName = (
+  entries: SharedDirEntry[],
+  dirName: string,
+): SharedDirEntry | null =>
+  entries.find((e) => e.isDirectory && sameName(e.name, dirName)) ?? null;
+
+// Subcarpeta de la playlist dentro de la carpeta elegida; la crea
+// si no existe. Sin carpeta de playlist, la raíz elegida.
+export const ensureSharedPlaylistDir = async (
+  ops: SharedFsOps,
+  rootUri: string,
+  folder: string | null,
+): Promise<string> => {
+  if (!folder) return rootUri;
+  const name = sanitizeFolderName(folder);
+  const entries = await ops.listDir(rootUri);
+  const existing = findDirByName(entries, name);
+  if (existing) return existing.uri;
+  return ops.makeDir(rootUri, name);
+};
+
+export type PlaceSharedStatus = 'imported' | 'replaced' | 'skipped-existing';
+
+export type PlaceSharedResult = {
+  status: PlaceSharedStatus;
+  destUri: string | null;
+};
+
+// Coloca un archivo ya descargado (staging local verificado) en la
+// carpeta compartida, con la misma semántica que placeWithBackup:
+// sin reemplazar no se pisa; al reemplazar se respalda antes y se
+// restaura si la escritura falla. El destino se verifica por tamaño.
+export const placeSharedFile = async (
+  ops: SharedFsOps,
+  input: {
+    rootUri: string;
+    folder: string | null;
+    stagingUri: string;
+    stagingSize: number;
+    fileName: string;
+    replace: boolean;
+    backupDirUri: string;
+  },
+): Promise<PlaceSharedResult> => {
+  const dirUri = await ensureSharedPlaylistDir(ops, input.rootUri, input.folder);
+  const entries = await ops.listDir(dirUri);
+  const existing = findFileByName(entries, input.fileName);
+  if (existing && !input.replace) {
+    return { status: 'skipped-existing', destUri: existing.uri };
+  }
+
+  // Respaldo del anterior antes de pisar: copia con el mismo nombre
+  // en .saf-bak-<fecha>/ dentro de la carpeta privada, para poder
+  // restaurarlo con su nombre exacto si la escritura falla.
+  let backupFileUri: string | null = null;
+  let originalSize = 0;
+  if (existing && input.replace) {
+    originalSize =
+      existing.size > 0
+        ? existing.size
+        : await ops.fileSize(existing.uri).catch(() => 0);
+    const backupDir = await ops.makeDir(
+      input.backupDirUri,
+      `.saf-bak-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
+    );
+    await ops.copyToFile(existing.uri, `${backupDir}/${input.fileName}`);
+    backupFileUri = `${backupDir}/${input.fileName}`;
+  }
+
+  try {
+    await ops.moveIntoDir(input.stagingUri, dirUri, {
+      overwrite: input.replace,
+    });
+    const after = await ops.listDir(dirUri);
+    const placed = findFileByName(after, input.fileName);
+    if (!placed || placed.size <= 0 || placed.size !== input.stagingSize) {
+      throw new Error('destino sin verificar');
+    }
+    return { status: existing ? 'replaced' : 'imported', destUri: placed.uri };
+  } catch (err) {
+    if (backupFileUri) {
+      // Si el original sigue intacto no se toca; si no, vuelve el respaldo.
+      const now = await ops.listDir(dirUri).catch(() => [] as SharedDirEntry[]);
+      const current = findFileByName(now, input.fileName);
+      if (!current || current.size !== originalSize) {
+        await ops
+          .copyIntoDir(backupFileUri, dirUri, { overwrite: true })
+          .catch(() => undefined);
+      }
+    }
+    throw err;
+  }
+};
+
+export type InternalFileKind = 'audio' | 'lyrics' | 'plain' | 'other';
+
+export type InternalFile = {
+  uri: string;
+  name: string;
+  folder: string | null;
+  size: number;
+  kind: InternalFileKind;
+};
+
+export type MigrationCounts = {
+  moved: number;
+  alreadyShared: number;
+  conflicts: number;
+  failed: number;
+  failures: string[];
+};
+
+// Tipo por extensión. (Duplica AUDIO_EXTS de library.ts a propósito:
+// este módulo no puede importarla sin arrastrar Expo.)
+export const kindOfFileName = (name: string): InternalFileKind => {
+  const lower = name.toLowerCase();
+  if (lower.endsWith('.lrc')) return 'lyrics';
+  if (lower.endsWith('.lyrics.txt')) return 'plain';
+  if (
+    ['.opus', '.mp3', '.m4a', '.ogg', '.flac', '.wav'].some((ext) =>
+      lower.endsWith(ext),
+    )
+  ) {
+    return 'audio';
+  }
+  return 'other';
+};
+
+const isBackupOrTemp = (name: string): boolean =>
+  name.includes('.bak-') || name.endsWith('.tmp');
+
+// Mueve lo que vive en la biblioteca interna (y descargas sueltas)
+// a su carpeta compartida. Por archivo: si ya existe con el mismo
+// tamaño se deja (ya está compartido); si existe con otro tamaño se
+// deja y se cuenta como conflicto (no se pisa una versión distinta);
+// si no existe se copia, se verifica por tamaño y entonces se
+// borra el original. Los respaldos .bak- y temporales no se mueven.
+export const migrateInternalToShared = async (
+  ops: SharedFsOps,
+  input: { rootUri: string; files: InternalFile[] },
+): Promise<MigrationCounts> => {
+  const counts: MigrationCounts = {
+    moved: 0,
+    alreadyShared: 0,
+    conflicts: 0,
+    failed: 0,
+    failures: [],
+  };
+  const byFolder = new Map<string | null, InternalFile[]>();
+  for (const file of input.files) {
+    if (isBackupOrTemp(file.name)) continue;
+    if (file.kind === 'other') continue;
+    const list = byFolder.get(file.folder) ?? [];
+    list.push(file);
+    byFolder.set(file.folder, list);
+  }
+  for (const [folder, files] of byFolder) {
+    let dirUri: string;
+    try {
+      dirUri = await ensureSharedPlaylistDir(ops, input.rootUri, folder);
+    } catch {
+      counts.failed += files.length;
+      for (const f of files) {
+        counts.failures.push(`${f.folder ?? 'Descargas'}/${f.name}`);
+      }
+      continue;
+    }
+    for (const file of files) {
+      try {
+        const entries = await ops.listDir(dirUri);
+        const existing = findFileByName(entries, file.name);
+        if (existing) {
+          if (existing.size === file.size && file.size > 0) {
+            counts.alreadyShared += 1;
+          } else {
+            counts.conflicts += 1;
+          }
+          continue;
+        }
+        await ops.copyIntoDir(file.uri, dirUri);
+        const after = await ops.listDir(dirUri);
+        const placed = findFileByName(after, file.name);
+        if (!placed || placed.size <= 0 || placed.size !== file.size) {
+          // Copia a medias: se retira lo que quedó para no dejar basura.
+          if (placed) await ops.deleteUri(placed.uri).catch(() => undefined);
+          throw new Error('copia sin verificar');
+        }
+        // El original se borra solo con la copia verificada. Si el
+        // borrado falla, la copia compartida ya es válida y el
+        // duplicado queda oculto por el dedupe de la biblioteca.
+        await ops.deleteUri(file.uri).catch(() => undefined);
+        counts.moved += 1;
+      } catch {
+        counts.failed += 1;
+        counts.failures.push(`${file.folder ?? 'Descargas'}/${file.name}`);
+      }
+    }
+  }
+  return counts;
+};
