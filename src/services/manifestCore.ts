@@ -1011,6 +1011,19 @@ export type ActiveOperation = {
   legacy: boolean;
 };
 
+// ¿El parche cambia algo visible/persistible? El polling y el SSE
+// reportan el mismo estado muchas veces; sin este filtro cada
+// reporte era setState (re-render de consumidores) + escritura en
+// AsyncStorage, y la app iba con lag durante Reparar. updatedAt
+// no cuenta: solo marca actividad.
+export const activePatchChanges = (
+  prev: ActiveOperation,
+  patch: Partial<ActiveOperation>,
+): boolean =>
+  (Object.keys(patch) as (keyof ActiveOperation)[]).some(
+    (key) => key !== 'updatedAt' && prev[key] !== patch[key],
+  );
+
 export type HistoryEntry = {
   clientOperationId: string;
   kind: OperationKind;

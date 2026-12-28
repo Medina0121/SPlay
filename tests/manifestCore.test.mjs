@@ -24,6 +24,7 @@ import {
   sanitizeEgresses,
   egressDisplayName,
   egressStateText,
+  activePatchChanges,
   operationWaitOf,
   operationWaitText,
   jobIsTerminal,
@@ -889,4 +890,19 @@ test('regresión 16:40: waiting con hora no es parcial terminal', () => {
   assert.equal(history[0].jobId, 'job-1640');
   assert.equal(history[0].nextAttemptAt, next);
   assert.equal(history[0].egressId, 'warp');
+});
+
+
+test('activePatchChanges: mismo estado no re-renderiza ni persiste', () => {
+  const prev = {
+    clientOperationId: 'op-1', jobId: 'job-1', kind: 'repair',
+    phase: 'downloading', playlistLocalId: 'pl-1', playlistName: 'Todo',
+    url: null, startedAt: 1, updatedAt: 2, total: 155, completed: 140,
+    failed: 3, currentTitle: 'X', errorCode: null, nextAttemptAt: null,
+    egressId: null, legacy: false,
+  };
+  assert.equal(activePatchChanges(prev, { phase: 'downloading', completed: 140 }), false);
+  assert.equal(activePatchChanges(prev, { updatedAt: 999 }), false);
+  assert.equal(activePatchChanges(prev, { completed: 141 }), true);
+  assert.equal(activePatchChanges(prev, { phase: 'importing' }), true);
 });

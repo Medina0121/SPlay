@@ -117,9 +117,21 @@ export const PlaylistDetail = ({
   const playlist: ManifestPlaylist | null = collection.playlistLocalId
     ? findPlaylist(app.manifest, collection.playlistLocalId)
     : null;
+  // Deps finas: `ops` cambia con cada reporte de progreso y
+  // recalcular Cuidado (155 pistas) en cada poll era lag visible.
   const issues = useMemo(
     () => (playlist ? ops.careFor(playlist, now) : []),
-    [ops, playlist, now],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [
+      ops.careFor,
+      playlist,
+      now,
+      ops.active?.phase,
+      ops.active?.nextAttemptAt,
+      ops.botCheckRetryAt,
+      ops.capabilities,
+      app.presentByFolder,
+    ],
   );
   // Header, pestaña y Reparar todo cuentan desde las mismas
   // tarjetas deduplicadas: una canción, un pendiente.
