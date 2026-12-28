@@ -9,7 +9,7 @@
 // de src/state/backHandler.ts.
 
 import React, { useCallback, useEffect, useState } from 'react';
-import { ActivityIndicator, BackHandler, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, Animated, BackHandler, Easing, StyleSheet, Text, View } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
@@ -38,11 +38,64 @@ const TABS: { key: TabKey; label: string; icon: IconName }[] = [
   { key: 'ajustes', label: 'Ajustes', icon: 'settings-outline' },
 ];
 
+// Reproductor/karaoke entran y salen con movimiento, no en seco:
+// el shell queda visible debajo y el overlay sube con opacidad y
+// una escala leve (driver nativo, sin blur: la Mirati lo aguanta).
+// Al cerrar se anima primero y se desmonta al terminar.
+const AnimatedOverlay = ({
+  closing,
+  onClosed,
+  children,
+}: {
+  closing: boolean;
+  onClosed: () => void;
+  children: React.ReactNode;
+}): React.JSX.Element => {
+  const [anim] = useState(() => new Animated.Value(0));
+  useEffect(() => {
+    Animated.timing(anim, {
+      toValue: 1,
+      duration: 260,
+      easing: Easing.out(Easing.cubic),
+      useNativeDriver: true,
+    }).start();
+  }, [anim]);
+  useEffect(() => {
+    if (!closing) return;
+    Animated.timing(anim, {
+      toValue: 0,
+      duration: 200,
+      easing: Easing.in(Easing.cubic),
+      useNativeDriver: true,
+    }).start(({ finished }) => {
+      if (finished) onClosed();
+    });
+  }, [anim, closing, onClosed]);
+  return (
+    <Animated.View
+      style={[
+        styles.overlay,
+        {
+          opacity: anim,
+          transform: [
+            { translateY: anim.interpolate({ inputRange: [0, 1], outputRange: [56, 0] }) },
+            { scale: anim.interpolate({ inputRange: [0, 1], outputRange: [0.98, 1] }) },
+          ],
+        },
+      ]}
+      pointerEvents={closing ? 'none' : 'auto'}
+    >
+      {children}
+    </Animated.View>
+  );
+};
+
 const Shell = (): React.JSX.Element => {
   const { hydrated, current } = useApp();
   const [tab, setTab] = useState<TabKey>('inicio');
   const [playerOpen, setPlayerOpen] = useState(false);
   const [karaokeFull, setKaraokeFull] = useState(false);
+  const [closingOverlay, setClosingOverlay] = useState<'player' | 'karaoke' | null>(null);
   const [activityVisited, setActivityVisited] = useState(false);
   // Foco TV: al arrancar y al cerrar un overlay se pide foco
   // preferido una vez (pestaña activa o mini-reproductor según
@@ -60,7 +113,11 @@ const Shell = (): React.JSX.Element => {
   const openPlayerFromContent = useCallback((): void => openPlayer('tab'), [openPlayer]);
   const openPlayerFromMini = useCallback((): void => openPlayer('mini'), [openPlayer]);
   const closePlayer = useCallback((): void => {
+    setClosingOverlay('player');
+  }, []);
+  const finishClosePlayer = useCallback((): void => {
     setPlayerOpen(false);
+    setClosingOverlay(null);
     setRestoreFocus(true);
   }, []);
   const openKaraokeFull = useCallback((): void => {
@@ -70,7 +127,11 @@ const Shell = (): React.JSX.Element => {
     setKaraokeFull(true);
   }, []);
   const closeKaraokeFull = useCallback((): void => {
+    setClosingOverlay('karaoke');
+  }, []);
+  const finishCloseKaraoke = useCallback((): void => {
     setKaraokeFull(false);
+    setClosingOverlay(null);
     setRestoreFocus(true);
   }, []);
   const clearRestoreFocus = useCallback((): void => setRestoreFocus(false), []);
@@ -209,8 +270,7 @@ const Shell = (): React.JSX.Element => {
         onPreferredFocus={clearRestoreFocus}
       />
       <View style={styles.pillBar} accessibilityRole="tablist">
-        {TABS.filter((t) => t.key !== 'ajustes').map(tabButton)}
-        {tabButton(TABS[3])}
+        {TABS.map(tabButton)}
       </View>
     </>
   );
@@ -218,7 +278,7 @@ const Shell = (): React.JSX.Element => {
   return (
     <SafeAreaView style={styles.root}>
       <View
-        style={overlayOpen ? styles.hidden : styles.main}
+        style={styles.main}
         pointerEvents={overlayOpen ? 'none' : 'auto'}
         accessibilityElementsHidden={overlayOpen}
         importantForAccessibility={overlayOpen ? 'no-hide-descendants' : 'auto'}
@@ -226,13 +286,13 @@ const Shell = (): React.JSX.Element => {
         {shell}
       </View>
       {karaokeFull ? (
-        <View style={styles.overlay}>
+        <AnimatedOverlay closing={closingOverlay === 'karaoke'} onClosed={finishCloseKaraoke}>
           <KaraokeScreen active visible onExit={closeKaraokeFull} />
-        </View>
+        </AnimatedOverlay>
       ) : playerOpen ? (
-        <View style={styles.overlay}>
+        <AnimatedOverlay closing={closingOverlay === 'player'} onClosed={finishClosePlayer}>
           <PlayerScreen onClose={closePlayer} onKaraoke={openKaraokeFull} />
-        </View>
+        </AnimatedOverlay>
       ) : null}
       <UpdateChecker />
     </SafeAreaView>
@@ -258,7 +318,7 @@ const styles = StyleSheet.create({
   hidden: { display: 'none' },
   // En flujo normal (shell oculto con display:none): respeta el
   // área segura igual que antes de ser overlay.
-  overlay: { flex: 1 },
+  overlay: { position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, backgroundColor: colors.bg },
   loading: { flex: 1, alignItems: 'center', justifyContent: 'center', gap: 16 },
   loadingText: { color: colors.muted, fontSize: sizes.bodyFont },
   tvRow: { flex: 1, flexDirection: 'row' },
@@ -296,8 +356,8 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     gap: 2,
     minHeight: 52,
-    minWidth: 64,
-    paddingHorizontal: 14,
+    minWidth: 58,
+    paddingHorizontal: 8,
     paddingVertical: 6,
     borderRadius: 999,
   },

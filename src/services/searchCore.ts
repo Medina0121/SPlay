@@ -159,3 +159,40 @@ export const formatDuration = (sec: number | null): string | null => {
   const s = Math.round(sec % 60);
   return `${m}:${String(s).padStart(2, '0')}`;
 };
+
+// Búsquedas recientes locales y sugerencias para que Buscar no
+// amanezca muerto: tocar una dispara la búsqueda de canciones.
+export const RECENT_SEARCHES_KEY = 'splay:recent-searches';
+export const MAX_RECENT_SEARCHES = 8;
+
+export const pushRecentSearch = (list: string[], query: string): string[] => {
+  const q = query.trim();
+  if (q.length < 2) return list;
+  const rest = list.filter((item) => item.toLowerCase() !== q.toLowerCase());
+  return [q, ...rest].slice(0, MAX_RECENT_SEARCHES);
+};
+
+export const sanitizeRecentSearches = (raw: unknown): string[] => {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const q = item.trim();
+    if (q.length < 2 || q.length > 80) continue;
+    if (out.some((seen) => seen.toLowerCase() === q.toLowerCase())) continue;
+    out.push(q);
+    if (out.length >= MAX_RECENT_SEARCHES) break;
+  }
+  return out;
+};
+
+export const SEARCH_SUGGESTIONS: readonly string[] = [
+  'Cumbia',
+  'Banda',
+  'Reguetón',
+  'Rock en español',
+  'Pop',
+  'Norteño',
+  'Electrónica',
+  'Baladas',
+];

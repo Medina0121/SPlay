@@ -233,6 +233,16 @@ export const searchCatalog = async (
     ),
   );
 
+// «Lo más escuchado» para Buscar sin buscar: chart del catálogo
+// vía spo (cacheado en el servidor).
+export const getChartTracks = async (
+  baseUrl: string,
+  accessCode?: string,
+): Promise<CatalogTrack[]> =>
+  parseCatalogResults(
+    await fetchJson(`${baseUrl}/api/search/chart`, undefined, accessCode),
+  ).tracks;
+
 export const getAlbumTracks = async (
   baseUrl: string,
   albumId: number,

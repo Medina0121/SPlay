@@ -1,6 +1,9 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  pushRecentSearch,
+  sanitizeRecentSearches,
+  SEARCH_SUGGESTIONS,
   findInLibrary,
   formatDuration,
   previewTrackOf,
@@ -36,6 +39,19 @@ describe('searchCore', () => {
     assert.equal(preview.preview, true);
     assert.equal(preview.collection, 'Vista previa');
     assert.equal(previewTrackOf({ ...track, previewUrl: null }), null);
+  });
+  it('recientes: recientes primero, sin duplicados y con tope', () => {
+    let list = [];
+    list = pushRecentSearch(list, 'Hello');
+    list = pushRecentSearch(list, 'Cumbia');
+    list = pushRecentSearch(list, 'hello');
+    assert.deepEqual(list, ['hello', 'Cumbia']);
+    assert.deepEqual(pushRecentSearch(list, 'x'), list);
+    for (let i = 0; i < 12; i += 1) list = pushRecentSearch(list, `q${i}`);
+    assert.equal(list.length, 8);
+    assert.deepEqual(sanitizeRecentSearches([' Cumbia ', 3, 'cumbia', 'x']), ['Cumbia']);
+    assert.deepEqual(sanitizeRecentSearches('no'), []);
+    assert.ok(SEARCH_SUGGESTIONS.length >= 6);
   });
   it('duración legible', () => {
     assert.equal(formatDuration(304), '5:04');

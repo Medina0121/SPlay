@@ -3,19 +3,24 @@
 // pregunta carpeta destino y al terminar suena completa. Una
 // parada de foco por fila: tocar abre las acciones de esa canción.
 
-import React, { memo, useCallback, useMemo, useState } from 'react';
+import React, { memo, useCallback, useEffect, useMemo, useState } from 'react';
 import { FlatList, StyleSheet, Text, TextInput, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { Image } from 'expo-image';
 import { colors, isTV, sizes, spacing } from '../theme';
 import { useApp } from '../state/AppProvider';
 import { useOperations } from '../state/OperationsProvider';
-import { FocusPressable } from '../components/ui';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import { FadeIn, FocusPressable } from '../components/ui';
 import {
   catalogTitleOf,
   findInLibrary,
   formatDuration,
   previewTrackOf,
+  pushRecentSearch,
+  sanitizeRecentSearches,
+  RECENT_SEARCHES_KEY,
+  SEARCH_SUGGESTIONS,
   type CatalogAlbum,
   type CatalogArtist,
   type CatalogTrack,
@@ -25,6 +30,7 @@ import {
   errorCodeOf,
   getAlbumTracks,
   getArtistTop,
+  getChartTracks,
   searchCatalog,
 } from '../services/spoApi';
 import { humanError } from '../services/manifestCore';
@@ -73,6 +79,9 @@ export const SearchScreen = (): React.JSX.Element => {
   const [error, setError] = useState<string | null>(null);
   const [searched, setSearched] = useState(false);
   const [selected, setSelected] = useState<CatalogTrack | null>(null);
+  const [chart, setChart] = useState<CatalogTrack[]>([]);
+  const [chartError, setChartError] = useState<string | null>(null);
+  const [recents, setRecents] = useState<string[]>([]);
   const [choosingDest, setChoosingDest] = useState(false);
   const [newFolder, setNewFolder] = useState('');
 
@@ -89,9 +98,32 @@ export const SearchScreen = (): React.JSX.Element => {
     return out.sort((a, b) => a.localeCompare(b, 'es'));
   }, [app.collections]);
 
+  // Buscar no amanece muerto: lo más escuchado del catálogo y las
+  // búsquedas recientes locales, sin esperar a que se escriba nada.
+  useEffect(() => {
+    let alive = true;
+    AsyncStorage.getItem(RECENT_SEARCHES_KEY)
+      .then((raw) => {
+        if (alive && raw) setRecents(sanitizeRecentSearches(JSON.parse(raw)));
+      })
+      .catch(() => undefined);
+    if (app.baseUrl) {
+      getChartTracks(app.baseUrl, app.settings.accessCode)
+        .then((tracks) => {
+          if (alive) setChart(tracks);
+        })
+        .catch((err) => {
+          if (alive) setChartError(humanError(errorCodeOf(err)));
+        });
+    }
+    return () => {
+      alive = false;
+    };
+  }, [app.baseUrl, app.settings.accessCode]);
+
   const runSearch = useCallback(
-    async (nextType: SearchType): Promise<void> => {
-      const q = query.trim();
+    async (nextType: SearchType, override?: string): Promise<void> => {
+      const q = (override ?? query).trim();
       if (q.length < 2) {
         setError('Se escribe al menos dos letras para buscar.');
         return;
@@ -125,6 +157,13 @@ export const SearchScreen = (): React.JSX.Element => {
                 })),
         );
         setSearched(true);
+        setRecents((prev) => {
+          const next = pushRecentSearch(prev, q);
+          AsyncStorage.setItem(RECENT_SEARCHES_KEY, JSON.stringify(next)).catch(
+            () => undefined,
+          );
+          return next;
+        });
       } catch (err) {
         setRows([]);
         setError(humanError(errorCodeOf(err)));
@@ -196,6 +235,10 @@ export const SearchScreen = (): React.JSX.Element => {
   const selectedLocal = selected
     ? findInLibrary(selected, app.collections)
     : null;
+  const idle = !searched && !context;
+  const shownRows: Row[] = idle
+    ? chart.map((track) => ({ kind: 'track' as const, track }))
+    : rows;
   const statusText = loading
     ? 'Buscando…'
     : error
@@ -204,10 +247,13 @@ export const SearchScreen = (): React.JSX.Element => {
         ? context
         : searched && rows.length === 0
           ? 'Sin resultados para esa búsqueda.'
-          : 'Canción, artista o álbum.';
+          : idle && chart.length > 0
+            ? 'Lo más escuchado ahora.'
+            : 'Canción, artista o álbum.';
 
+  const currentId = app.current?.id;
   const renderRow = useCallback(
-    ({ item }: { item: Row }): React.JSX.Element => {
+    ({ item, index }: { item: Row; index: number }): React.JSX.Element => {
       if (item.kind === 'album') {
         return (
           <FocusPressable
@@ -215,7 +261,7 @@ export const SearchScreen = (): React.JSX.Element => {
             onPress={() => openAlbum(item.album)}
             accessibilityLabel={`Álbum ${item.album.title}`}
           >
-            <CoverImage uri={item.album.coverUrl} size={isTV ? 72 : 56} />
+            <CoverImage uri={item.album.coverUrl} size={isTV ? 80 : 64} />
             <View style={styles.rowMeta}>
               <Text style={styles.rowTitle} numberOfLines={1}>
                 {item.album.title}
@@ -237,7 +283,7 @@ export const SearchScreen = (): React.JSX.Element => {
             onPress={() => openArtist(item.artist)}
             accessibilityLabel={`Artista ${item.artist.name}`}
           >
-            <CoverImage uri={item.artist.coverUrl} size={isTV ? 72 : 56} />
+            <CoverImage uri={item.artist.coverUrl} size={isTV ? 80 : 64} />
             <View style={styles.rowMeta}>
               <Text style={styles.rowTitle} numberOfLines={1}>
                 {item.artist.name}
@@ -255,36 +301,69 @@ export const SearchScreen = (): React.JSX.Element => {
       const track = item.track;
       const local = findInLibrary(track, app.collections);
       const duration = formatDuration(track.durationSec);
+      const downloading =
+        ops.active?.url === `https://www.deezer.com/track/${track.deezerId}`;
+      const previewing = currentId === `preview:${track.deezerId}`;
+      const stateLabel = local
+        ? 'Ya en tu biblioteca'
+        : downloading
+          ? 'Descargando…'
+          : previewing
+            ? 'Vista previa sonando'
+            : null;
       return (
-        <FocusPressable
-          style={styles.row}
-          onPress={() => {
-            setSelected(track);
-            setChoosingDest(false);
-          }}
-          accessibilityLabel={`${catalogTitleOf(track)}, ${track.artist}`}
-        >
-          <CoverImage uri={track.coverUrl} size={isTV ? 72 : 56} />
-          <View style={styles.rowMeta}>
-            <Text style={styles.rowTitle} numberOfLines={1}>
-              {catalogTitleOf(track)}
-            </Text>
-            <Text style={styles.rowSub} numberOfLines={1}>
-              {[track.artist, track.album, duration].filter(Boolean).join(' · ')}
-            </Text>
-            {local ? (
-              <Text style={styles.inLibrary}>Ya en tu biblioteca</Text>
-            ) : null}
-          </View>
-        </FocusPressable>
+        <FadeIn index={index}>
+          <FocusPressable
+            style={[styles.row, previewing ? styles.rowPlaying : null]}
+            onPress={() => {
+              setSelected(track);
+              setChoosingDest(false);
+            }}
+            accessibilityLabel={`${catalogTitleOf(track)}, ${track.artist}${stateLabel ? `. ${stateLabel}` : ''}`}
+          >
+            {idle ? <Text style={styles.rank}>{index + 1}</Text> : null}
+            <CoverImage uri={track.coverUrl} size={isTV ? 80 : 64} />
+            <View style={styles.rowMeta}>
+              <Text style={styles.rowTitle} numberOfLines={1}>
+                {catalogTitleOf(track)}
+              </Text>
+              <Text style={styles.rowArtist} numberOfLines={1}>
+                {track.artist}
+              </Text>
+              <Text style={styles.rowSub} numberOfLines={1}>
+                {[track.album, duration].filter(Boolean).join(' · ')}
+              </Text>
+              {stateLabel ? (
+                <Text style={local ? styles.inLibrary : styles.stateAccent}>
+                  {stateLabel}
+                </Text>
+              ) : null}
+            </View>
+            <Ionicons
+              name={
+                local
+                  ? 'checkmark-circle'
+                  : downloading
+                    ? 'hourglass-outline'
+                    : previewing
+                      ? 'volume-high'
+                      : track.previewUrl
+                        ? 'play-circle-outline'
+                        : 'download-outline'
+              }
+              size={24}
+              color={local ? colors.ok : previewing ? colors.accent : colors.muted}
+            />
+          </FocusPressable>
+        </FadeIn>
       );
     },
-    [app.collections, openAlbum, openArtist],
+    [app.collections, currentId, idle, openAlbum, openArtist, ops.active?.url],
   );
 
   return (
     <FlatList
-      data={rows}
+      data={shownRows}
       keyExtractor={(item) =>
         item.kind === 'track'
           ? `t${item.track.deezerId}`
@@ -342,7 +421,58 @@ export const SearchScreen = (): React.JSX.Element => {
               </FocusPressable>
             ))}
           </View>
+          {idle && recents.length > 0 ? (
+            <View style={styles.suggestBlock}>
+              <Text style={styles.sectionTitle}>Búsquedas recientes</Text>
+              <View style={styles.chipsWrap}>
+                {recents.map((recent) => (
+                  <FocusPressable
+                    key={recent}
+                    style={styles.chip}
+                    onPress={() => {
+                      setQuery(recent);
+                      setType('track');
+                      runSearch('track', recent);
+                    }}
+                    accessibilityLabel={`Buscar ${recent}`}
+                  >
+                    <Ionicons name="time-outline" size={15} color={colors.muted} />
+                    <Text style={styles.chipText}>{recent}</Text>
+                  </FocusPressable>
+                ))}
+              </View>
+            </View>
+          ) : null}
+          {idle ? (
+            <View style={styles.suggestBlock}>
+              <Text style={styles.sectionTitle}>Para explorar</Text>
+              <View style={styles.chipsWrap}>
+                {SEARCH_SUGGESTIONS.map((suggestion) => (
+                  <FocusPressable
+                    key={suggestion}
+                    style={styles.chip}
+                    onPress={() => {
+                      setQuery(suggestion);
+                      setType('track');
+                      runSearch('track', suggestion);
+                    }}
+                    accessibilityLabel={`Buscar ${suggestion}`}
+                  >
+                    <Text style={styles.chipText}>{suggestion}</Text>
+                  </FocusPressable>
+                ))}
+              </View>
+              {chart.length > 0 ? (
+                <Text style={styles.sectionTitle}>Lo más escuchado</Text>
+              ) : chartError ? (
+                <Text style={styles.rowSub}>
+                  No se pudo cargar lo más escuchado. La búsqueda sigue funcionando.
+                </Text>
+              ) : null}
+            </View>
+          ) : null}
           {selected ? (
+            <FadeIn>
             <View style={styles.panel}>
               <View style={styles.row}>
                 <CoverImage uri={selected.coverUrl} size={isTV ? 88 : 72} />
@@ -463,6 +593,7 @@ export const SearchScreen = (): React.JSX.Element => {
                 </Text>
               ) : null}
             </View>
+            </FadeIn>
           ) : null}
         </View>
       }
@@ -508,6 +639,9 @@ const styles = StyleSheet.create({
   chips: { flexDirection: 'row', gap: spacing.sm },
   chip: {
     minHeight: sizes.touchMin,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
     justifyContent: 'center',
     paddingHorizontal: 16,
     borderRadius: 999,
@@ -527,7 +661,25 @@ const styles = StyleSheet.create({
     borderTopWidth: StyleSheet.hairlineWidth,
   },
   rowMeta: { flex: 1, gap: 2 },
-  rowTitle: { color: colors.text, fontSize: sizes.bodyFont, fontWeight: '700' },
+  rowTitle: { color: colors.text, fontSize: isTV ? 19 : 16, fontWeight: '800' },
+  rowArtist: { color: colors.text, fontSize: sizes.smallFont, opacity: 0.85 },
+  rank: {
+    color: colors.muted,
+    fontSize: 15,
+    fontWeight: '900',
+    width: 26,
+    textAlign: 'center',
+  },
+  rowPlaying: { backgroundColor: colors.surface },
+  stateAccent: { color: colors.accent, fontSize: sizes.smallFont, fontWeight: '700' },
+  sectionTitle: {
+    color: colors.text,
+    fontSize: isTV ? 20 : 17,
+    fontWeight: '900',
+    marginTop: spacing.sm,
+  },
+  suggestBlock: { gap: spacing.sm },
+  chipsWrap: { flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm },
   rowSub: { color: colors.muted, fontSize: sizes.smallFont },
   inLibrary: { color: colors.ok, fontSize: sizes.smallFont, fontWeight: '700' },
   coverFallback: {
