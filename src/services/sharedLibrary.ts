@@ -40,7 +40,15 @@ export const expoSharedFsOps: SharedFsOps = {
       uri: entry.uri,
       name: entryName(entry),
       isDirectory: entry instanceof Directory,
-      size: entry instanceof File ? entry.size : 0,
+      // En SAF no se pide el tamaño al listar: sería una consulta
+      // al proveedor por archivo y «Todo» tiene cientos. El núcleo
+      // lo resuelve puntual con fileSize solo donde importa.
+      size:
+        entry instanceof File && !entry.uri.startsWith('content://')
+          ? entry.size
+          : entry instanceof File
+            ? null
+            : 0,
     }));
   },
   makeDir: async (parentUri: string, name: string): Promise<string> =>

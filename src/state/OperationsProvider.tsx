@@ -36,6 +36,7 @@ import {
   jobIsTerminal,
   nextAttemptForEgress,
   normalizeText,
+  activePatchChanges,
   operationWaitOf,
   operationWaitText,
   reconcileOperationWait,
@@ -200,6 +201,8 @@ export const OperationsProvider = ({
     (patch: Partial<ActiveOperation>): void => {
       const prev = activeRef.current;
       if (!prev) return;
+      // Mismo estado reportado otra vez: ni re-render ni escritura.
+      if (!activePatchChanges(prev, patch)) return;
       setActiveBoth({ ...prev, ...patch, updatedAt: Date.now() });
     },
     [setActiveBoth],
@@ -608,6 +611,14 @@ export const OperationsProvider = ({
                   .map((t) => t.songId as string),
               ),
               replaceLyrics: op.kind === 'repair',
+              onProgress: (done, total, title) => {
+                patchActive({
+                  phase: 'importing',
+                  currentTitle: title
+                    ? `${title} (${done + 1}/${total})`
+                    : null,
+                });
+              },
             },
             current.settings.accessCode,
           );
@@ -619,7 +630,18 @@ export const OperationsProvider = ({
       const playlist = cancelled
         ? null
         : await applyJobToManifest(op, job, imported).catch(() => null);
-      await current.rescan(true).catch(() => undefined);
+      // El rescan final no puede retener el cierre de la
+      // operación: si el escaneo SAF se atora, la operación se
+      // cierra igual y el escaneo sigue detrás (un solo escaneo a
+      // la vez ya lo garantiza AppProvider). Sin este tope, la
+      // fase «Guardando en la biblioteca» duraba lo que durara el
+      // escaneo, sin progreso ni salida.
+      await Promise.race([
+        current.rescan(true).catch(() => undefined),
+        new Promise<void>((resolve) => {
+          setTimeout(resolve, 45_000);
+        }),
+      ]);
 
       const counts = trackCounts(job);
       const importedCount = imported.filter(
@@ -726,8 +748,16 @@ export const OperationsProvider = ({
       const current = appRef.current;
       let stopped = false;
       let fastPoll: ReturnType<typeof setInterval> | null = null;
+      // Un solo poll a la vez y con suelo de 2 s: SSE + polling
+      // rápido + polling lento disparaban getJob (155 pistas de
+      // JSON) en paralelo y cada respuesta re-renderizaba la app.
+      let pollInFlight = false;
+      let lastPollAt = 0;
 
       const pollOnce = async (): Promise<void> => {
+        if (pollInFlight || Date.now() - lastPollAt < 2_000) return;
+        pollInFlight = true;
+        lastPollAt = Date.now();
         try {
           const job = await getJob(current.baseUrl, jobId, current.settings.accessCode);
           if (stopped) return;
@@ -782,10 +812,20 @@ export const OperationsProvider = ({
           if (wait.terminal) {
             stopped = true;
             const latest = activeRef.current ?? op;
-            await finishOperation({ ...latest, jobId }, job);
+            try {
+              await finishOperation({ ...latest, jobId }, job);
+            } catch {
+              // Un cierre que truena no deja la operación zombie:
+              // se suelta la guarda y el siguiente poll reintenta
+              // importar/cerrar (importar es idempotente).
+              finishingRef.current = null;
+              stopped = false;
+            }
           }
         } catch {
           // Polling tolerante: el siguiente intento cubre.
+        } finally {
+          pollInFlight = false;
         }
       };
       const startFastPolling = (): void => {

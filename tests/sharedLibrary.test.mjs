@@ -743,3 +743,34 @@ test('repair: sin archivos con timestamp no hace nada', async () => {
   });
   assert.equal(fs.nodes.get(dir).children.size, 4);
 });
+
+test('place: listado SAF sin tamaños resuelve solo el archivo colocado', async () => {
+  const { fs, ops, root, stagingDir, backupRoot } = setup();
+  const dir = fs.dir(root, 'Todo');
+  // Carpeta grande tipo «Todo»: cientos de archivos ajenos.
+  for (let i = 0; i < 300; i += 1) fs.file(dir, `Otra ${i}.mp3`, 1000 + i);
+  let sizeQueries = 0;
+  const safOps = {
+    ...ops,
+    listDir: async (dirUri) =>
+      (await ops.listDir(dirUri)).map((e) => ({ ...e, size: null })),
+    fileSize: async (uri) => {
+      sizeQueries += 1;
+      return ops.fileSize(uri);
+    },
+  };
+  const staging = fs.file(stagingDir, 'Plan B - Es un Secreto.mp3', 4990430);
+  const out = await placeSharedFile(safOps, {
+    rootUri: root,
+    folder: 'Todo',
+    stagingUri: staging,
+    stagingSize: 4990430,
+    fileName: 'Plan B - Es un Secreto.mp3',
+    replace: false,
+    backupDirUri: backupRoot,
+  });
+  assert.equal(out.status, 'imported');
+  // Solo se pregunta el tamaño del archivo colocado, no el de los
+  // 300 ajenos en cada listado.
+  assert.ok(sizeQueries <= 2, `consultas de tamaño: ${sizeQueries}`);
+});

@@ -26,8 +26,24 @@ export type SharedDirEntry = {
   uri: string;
   name: string;
   isDirectory: boolean;
-  size: number;
+  // Null = no se preguntó. En SAF pedir el tamaño de cada entrada
+  // al listar es una consulta al proveedor de documentos por
+  // archivo: listar «Todo» (300+ archivos) antes y después de
+  // colocar cada canción convertía la importación en decenas de
+  // miles de consultas y la fase parecía colgada una hora. El
+  // tamaño se resuelve solo del archivo que importa, con fileSize.
+  size: number | null;
 };
+
+// Tamaño real de una entrada: el del listado si vino, o una sola
+// consulta puntual si el listado no lo trajo (SAF).
+export const entrySize = async (
+  ops: SharedFsOps,
+  entry: SharedDirEntry,
+): Promise<number> =>
+  entry.size !== null && entry.size > 0
+    ? entry.size
+    : ops.fileSize(entry.uri).catch(() => 0);
 
 // Mapa asíncrono con concurrencia acotada y orden preservado.
 // Listar carpetas SAF una por una era gran parte del arranque de
@@ -178,10 +194,7 @@ export const placeSharedFile = async (
   let backupFileUri: string | null = null;
   let originalSize = 0;
   if (existing && input.replace) {
-    originalSize =
-      existing.size > 0
-        ? existing.size
-        : await ops.fileSize(existing.uri).catch(() => 0);
+    originalSize = await entrySize(ops, existing);
     const backupDir = await ops.makeDir(
       input.backupDirUri,
       `.saf-bak-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
@@ -203,7 +216,7 @@ export const placeSharedFile = async (
     });
     const after = await ops.listDir(dirUri);
     const placed = findFileByName(after, input.fileName);
-    if (!placed || placed.size <= 0 || placed.size !== input.stagingSize) {
+    if (!placed || (await entrySize(ops, placed)) !== input.stagingSize) {
       throw new Error('destino sin verificar');
     }
     return { status: existing ? 'replaced' : 'imported', destUri: placed.uri };
@@ -212,7 +225,7 @@ export const placeSharedFile = async (
       // Si el original sigue intacto no se toca; si no, vuelve el respaldo.
       const now = await ops.listDir(dirUri).catch(() => [] as SharedDirEntry[]);
       const current = findFileByName(now, input.fileName);
-      if (!current || current.size !== originalSize) {
+      if (!current || (await entrySize(ops, current)) !== originalSize) {
         await ops
           .copyIntoDir(backupFileUri, dirUri, { overwrite: true })
           .catch(() => undefined);
@@ -300,7 +313,7 @@ export const migrateInternalToShared = async (
         const entries = await ops.listDir(dirUri);
         const existing = findFileByName(entries, file.name);
         if (existing) {
-          if (existing.size === file.size && file.size > 0) {
+          if ((await entrySize(ops, existing)) === file.size && file.size > 0) {
             counts.alreadyShared += 1;
           } else {
             counts.conflicts += 1;
@@ -310,7 +323,7 @@ export const migrateInternalToShared = async (
         await ops.copyIntoDir(file.uri, dirUri);
         const after = await ops.listDir(dirUri);
         const placed = findFileByName(after, file.name);
-        if (!placed || placed.size <= 0 || placed.size !== file.size) {
+        if (!placed || (await entrySize(ops, placed)) !== file.size) {
           // Copia a medias: se retira lo que quedó para no dejar basura.
           if (placed) await ops.deleteUri(placed.uri).catch(() => undefined);
           throw new Error('copia sin verificar');
@@ -404,12 +417,10 @@ export const repairTimestampedSharedFiles = async (
           .listDir(dirUri)
           .catch(() => [] as SharedDirEntry[]);
         const existing = findFileByName(current, finalName);
+        const entryBytes = await entrySize(ops, entry);
         if (existing) {
-          const size =
-            existing.size > 0
-              ? existing.size
-              : await ops.fileSize(existing.uri).catch(() => 0);
-          if (size > 0 && size === entry.size) {
+          const size = await entrySize(ops, existing);
+          if (size > 0 && size === entryBytes) {
             await ops.deleteUri(entry.uri);
             counts.deduped += 1;
           } else {
@@ -429,7 +440,7 @@ export const repairTimestampedSharedFiles = async (
         }
         const after = await ops.listDir(dirUri);
         const placed = findFileByName(after, finalName);
-        if (!placed || placed.size <= 0 || placed.size !== entry.size) {
+        if (!placed || (await entrySize(ops, placed)) !== entryBytes) {
           if (placed) await ops.deleteUri(placed.uri).catch(() => undefined);
           throw new Error('copia sin verificar');
         }

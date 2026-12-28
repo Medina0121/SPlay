@@ -606,6 +606,10 @@ export type ExactImportOptions = {
   replaceSongIds: Set<string>;
   // Permitir reemplazar letra existente (repair de letra).
   replaceLyrics: boolean;
+  // Progreso por pista durante la importación: sin esto la fase
+  // «Guardando en la biblioteca» no decía qué archivo iba ni
+  // cuántos faltaban, y una importación lenta parecía colgada.
+  onProgress?: (done: number, total: number, title: string) => void;
 };
 
 const verifyLyricsFile = async (file: File, kind: 'lrc' | 'plain'): Promise<boolean> => {
@@ -677,7 +681,8 @@ export const importOperationFiles = async (
 
   // Coloca staging en destino con respaldo/restauración, en interno
   // o en compartido según toque. Misma semántica en ambos.
-  const placeFile = async (
+  const PLACE_TIMEOUT_MS = 90_000;
+  const placeFileInner = async (
     staging: File,
     fileName: string,
     replace: boolean,
@@ -701,8 +706,39 @@ export const importOperationFiles = async (
     if (!dir) throw new Error('sin destino');
     return placeWithBackup(staging, dir, fileName, replace);
   };
+  // Una colocación SAF sin timeout podía dejar la operación en
+  // «Guardando en la biblioteca» para siempre. Si vence, la pista
+  // se marca fallida y el resto sigue; si el movimiento termina
+  // tarde, el siguiente repair lo ve como ya existente y no duplica.
+  const placeFile = async (
+    staging: File,
+    fileName: string,
+    replace: boolean,
+  ): Promise<'imported' | 'replaced' | 'skipped-existing'> => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      return await Promise.race([
+        placeFileInner(staging, fileName, replace),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error('timeout al guardar en la biblioteca')),
+            PLACE_TIMEOUT_MS,
+          );
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
 
+  // La misma grabación puede venir dos veces en la playlist (dos
+  // songIds, un solo archivo en el job). Importarla dos veces
+  // re-descargaba y re-colocaba audio y letra; la segunda copia
+  // reusa el resultado de la primera con su propio songId.
+  const importedByRelPath = new Map<string, ImportedTrackResult>();
+  let progressDone = 0;
   for (const track of job.tracks) {
+    options.onProgress?.(progressDone, job.tracks.length, track.title);
     const base: ImportedTrackResult = {
       songId: track.songId ?? null,
       title: track.title,
@@ -722,6 +758,7 @@ export const importOperationFiles = async (
       // Pista sin archivo en esta operación (ya estaba, falló o la
       // revisión no pidió bajarla): el manifiesto se actualiza con
       // el diff, no con un archivo inventado.
+      progressDone += 1;
       results.push({
         ...base,
         status: track.status === 'failed' ? 'failed' : 'no-file',
@@ -738,6 +775,15 @@ export const importOperationFiles = async (
     const fileName = relPath
       ? safeDecode(relPath.split('/').pop() ?? relPath)
       : null;
+    const dedupeKey = relPath ?? (files.lyrics ?? files.plainLyrics ?? null);
+    const alreadyImported = dedupeKey
+      ? importedByRelPath.get(dedupeKey)
+      : undefined;
+    if (alreadyImported && alreadyImported.status !== 'failed') {
+      progressDone += 1;
+      results.push({ ...alreadyImported, songId: base.songId, title: base.title });
+      continue;
+    }
     const replaceAudio =
       (track.songId ? options.replaceSongIds.has(track.songId) : false) ||
       track.action === 'replace-audio';
@@ -760,6 +806,7 @@ export const importOperationFiles = async (
           );
         }
       } catch {
+        progressDone += 1;
         results.push({ ...base, status: 'failed', errorCode: 'import-failed' });
         continue;
       }
@@ -844,14 +891,18 @@ export const importOperationFiles = async (
             : 'missing';
     }
 
-    results.push({
+    const result: ImportedTrackResult = {
       ...base,
       status: wantsAudio ? audioStatus : 'imported',
       fileName: placedFileName,
       lyricsFileName,
       plainLyricsFileName,
       lyricsState,
-    });
+    };
+    if (dedupeKey) importedByRelPath.set(dedupeKey, result);
+    progressDone += 1;
+    results.push(result);
   }
+  options.onProgress?.(progressDone, job.tracks.length, '');
   return results;
 };
