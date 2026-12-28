@@ -18,7 +18,7 @@ import {
   secureStoreAvailable,
   usesLocalServer,
 } from '../services/settings';
-import { decodeInvite, encodeInvite } from '../services/manifestCore';
+import { decodeInvite, encodeInvite, rescueSessionNotice } from '../services/manifestCore';
 import { Disclosure, FocusPressable } from '../components/ui';
 import { egressSummary, nextExpanded } from '../services/disclosureCore';
 import { SleepTimerControl } from '../components/SleepTimer';
@@ -256,6 +256,11 @@ export const SettingsScreen = (): React.JSX.Element => {
           </FocusPressable>
         </View>
         <Text style={styles.help}>{healthText}</Text>
+        {rescueSessionNotice(ops.capabilities?.rescueSession) ? (
+          <Text style={styles.help} accessibilityLiveRegion="polite">
+            {rescueSessionNotice(ops.capabilities?.rescueSession)}
+          </Text>
+        ) : null}
         {ops.capabilities?.youtubeEgresses &&
         ops.capabilities.youtubeEgresses.length > 0 ? (
           <Disclosure

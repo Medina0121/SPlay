@@ -1009,6 +1009,10 @@ export type ActiveOperation = {
   egressId: string | null;
   // true si corre contra un servidor viejo (descarga clásica).
   legacy: boolean;
+  // Buscar: carpeta destino elegida (null = Descargas/raíz) y
+  // título a reproducir al terminar. undefined = operación normal.
+  destFolder?: string | null;
+  autoplayTitle?: string | null;
 };
 
 // ¿El parche cambia algo visible/persistible? El polling y el SSE
@@ -1753,6 +1757,11 @@ const SERVER_ERROR_CODE_MAP: Record<string, string> = {
   JOB_CANCELLED: 'cancelled',
   JOB_TIMEOUT: 'timeout',
   JOB_ABORTED: 'interrupted',
+  SERVER_RESTARTED: 'interrupted',
+  TOO_MANY_ACTIVE_JOBS: 'too-many-active',
+  INVALID_SEARCH: 'invalid-search',
+  CATALOG_SEARCH_FAILED: 'catalog-failed',
+  SERVER_QUEUE_FULL: 'queue-full',
   PROCESS_TIMEOUT: 'timeout',
   TRACK_SEARCH_TIMEOUT: 'timeout',
   COVER_TIMEOUT: 'timeout',
@@ -1850,6 +1859,14 @@ export const humanError = (errorCode: string | null): string => {
       return 'Sin conexión con el servicio de descargas. Se revisa la conexión y se reintenta.';
     case 'rate-limited':
       return 'Se alcanzó el límite de descargas por ahora. Se reintenta en un rato.';
+    case 'too-many-active':
+      return 'Ya hay descargas en curso en este dispositivo. Se espera a que termine una y se reintenta.';
+    case 'queue-full':
+      return 'La cola de descargas del servidor de casa está llena por ahora. Se espera a que avance y se reintenta.';
+    case 'invalid-search':
+      return 'Se escribe al menos dos letras para buscar.';
+    case 'catalog-failed':
+      return 'No se pudo consultar el catálogo de música. Se reintenta en unos minutos.';
     case YOUTUBE_EGRESS_LIMITED:
       return 'YouTube está limitando esta salida de descarga. No es un problema de la playlist: la operación espera su ventana y reintenta sola.';
     case YOUTUBE_BOT_CHECK:
@@ -1911,6 +1928,40 @@ export const humanError = (errorCode: string | null): string => {
   }
 };
 
+// Aviso discreto de la sesión de rescate (capabilities.deezer.session
+// del servidor): solo cuando vence pronto o ya venció la estimación.
+// Sin fecha configurada, servidor viejo o estado ok → null, sin
+// aviso falso. Texto llano, sin jerga (nada de ARL/Deemix aquí).
+export type RescueSession = {
+  state: string;
+  daysLeft: number | null;
+};
+
+export const sanitizeRescueSession = (raw: unknown): RescueSession | null => {
+  if (!isRecord(raw) || typeof raw.state !== 'string') return null;
+  return {
+    state: raw.state,
+    daysLeft: typeof raw.daysLeft === 'number' ? raw.daysLeft : null,
+  };
+};
+
+export const rescueSessionNotice = (
+  session: RescueSession | null | undefined,
+): string | null => {
+  if (!session) return null;
+  if (session.state === 'expired') {
+    return 'La sesión de rescate venció y hay que renovarla en el servidor de casa. Las demás fuentes siguen trabajando.';
+  }
+  if (session.state === 'expiring') {
+    const days =
+      session.daysLeft !== null && session.daysLeft > 0
+        ? ` en unos ${session.daysLeft} día${session.daysLeft === 1 ? '' : 's'}`
+        : ' pronto';
+    return `La sesión de rescate vence${days}; hay que renovarla en el servidor de casa.`;
+  }
+  return null;
+};
+
 export const sanitizeActiveOperation = (raw: unknown): ActiveOperation | null => {
   if (!isRecord(raw)) return null;
   const id = str(raw.clientOperationId);
@@ -1945,6 +1996,9 @@ export const sanitizeActiveOperation = (raw: unknown): ActiveOperation | null =>
     nextAttemptAt: parseAttemptAt(raw.nextAttemptAt),
     egressId: str(raw.egressId),
     legacy: raw.legacy === true,
+    destFolder:
+      raw.destFolder === null ? null : str(raw.destFolder) ?? undefined,
+    autoplayTitle: str(raw.autoplayTitle),
   };
 };
 

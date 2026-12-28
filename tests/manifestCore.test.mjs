@@ -42,6 +42,8 @@ import {
   remapStatMap,
   humanError,
   normalizeErrorCode,
+  rescueSessionNotice,
+  sanitizeRescueSession,
   failureDetail,
   sanitizeActiveOperation,
   serverModeForProbe,
@@ -905,4 +907,35 @@ test('activePatchChanges: mismo estado no re-renderiza ni persiste', () => {
   assert.equal(activePatchChanges(prev, { updatedAt: 999 }), false);
   assert.equal(activePatchChanges(prev, { completed: 141 }), true);
   assert.equal(activePatchChanges(prev, { phase: 'importing' }), true);
+});
+
+
+test('aviso de sesión de rescate: solo expiring/expired, sin aviso falso', () => {
+  assert.equal(rescueSessionNotice(null), null);
+  assert.equal(rescueSessionNotice({ state: 'ok', daysLeft: 80 }), null);
+  assert.equal(rescueSessionNotice({ state: 'not-configured', daysLeft: null }), null);
+  assert.equal(rescueSessionNotice({ state: 'disabled', daysLeft: null }), null);
+  assert.match(
+    rescueSessionNotice({ state: 'expiring', daysLeft: 9 }),
+    /vence en unos 9 días; hay que renovarla en el servidor de casa/,
+  );
+  assert.match(
+    rescueSessionNotice({ state: 'expired', daysLeft: -2 }),
+    /venció y hay que renovarla en el servidor de casa/,
+  );
+  assert.deepEqual(sanitizeRescueSession({ state: 'expiring', daysLeft: 9 }), {
+    state: 'expiring',
+    daysLeft: 9,
+  });
+  assert.equal(sanitizeRescueSession('basura'), null);
+  assert.equal(sanitizeRescueSession(null), null);
+});
+
+test('límites del servidor: códigos nuevos con mensaje llano, nunca sin conexión', () => {
+  assert.equal(normalizeErrorCode('TOO_MANY_ACTIVE_JOBS'), 'too-many-active');
+  assert.equal(normalizeErrorCode('SERVER_QUEUE_FULL'), 'queue-full');
+  assert.equal(normalizeErrorCode('SERVER_RESTARTED'), 'interrupted');
+  assert.match(humanError('TOO_MANY_ACTIVE_JOBS'), /Ya hay descargas en curso en este dispositivo/);
+  assert.match(humanError('SERVER_QUEUE_FULL'), /cola de descargas .* está llena/);
+  assert.doesNotMatch(humanError('TOO_MANY_ACTIVE_JOBS'), /Sin conexión/);
 });

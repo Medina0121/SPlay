@@ -23,6 +23,7 @@ import {
   operationKindLabel,
   operationWaitText,
   phaseLabel,
+  rescueSessionNotice,
   type HistoryEntry,
 } from '../services/manifestCore';
 import { parseSpotifyKind } from '../services/spoApi';
@@ -192,6 +193,12 @@ export const ActivityScreen = (): React.JSX.Element => {
           <Ionicons name="refresh" size={18} color={colors.cyan} />
         </FocusPressable>
       </View>
+
+      {rescueSessionNotice(ops.capabilities?.rescueSession) ? (
+        <Text style={styles.waitText} accessibilityLiveRegion="polite">
+          {rescueSessionNotice(ops.capabilities?.rescueSession)}
+        </Text>
+      ) : null}
 
       {ops.capabilities?.youtubeEgresses &&
       ops.capabilities.youtubeEgresses.length > 0 ? (

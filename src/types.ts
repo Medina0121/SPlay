@@ -20,6 +20,10 @@ export type Track = {
   // Letra sin sincronizar (.lyrics.txt), si existe.
   plainLyricsUri: string | null;
   source: 'carpeta' | 'descargas' | 'interna';
+  // Vista previa de Buscar (30 s, URL temporal): no es biblioteca,
+  // no cuenta estadísticas.
+  preview?: boolean;
+  coverUrl?: string | null;
 };
 
 export type Collection = {
@@ -188,4 +192,4 @@ export type Settings = {
   musicDirUri: string | null;
 };
 
-export type TabKey = 'inicio' | 'actividad' | 'karaoke' | 'ajustes';
+export type TabKey = 'inicio' | 'buscar' | 'actividad' | 'karaoke' | 'ajustes';

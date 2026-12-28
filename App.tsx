@@ -19,6 +19,7 @@ import { AppProvider, useApp } from './src/state/AppProvider';
 import { runBackHandlers } from './src/state/backHandler';
 import { MusicScreen } from './src/screens/MusicScreen';
 import { ActivityScreen } from './src/screens/ActivityScreen';
+import { SearchScreen } from './src/screens/SearchScreen';
 import { OperationsProvider } from './src/state/OperationsProvider';
 import { KaraokeScreen } from './src/screens/KaraokeScreen';
 import { SettingsScreen } from './src/screens/SettingsScreen';
@@ -31,6 +32,7 @@ type IconName = React.ComponentProps<typeof Ionicons>['name'];
 
 const TABS: { key: TabKey; label: string; icon: IconName }[] = [
   { key: 'inicio', label: 'Inicio', icon: 'albums' },
+  { key: 'buscar', label: 'Buscar', icon: 'search' },
   { key: 'actividad', label: 'Actividad', icon: 'pulse' },
   { key: 'karaoke', label: 'Karaoke', icon: 'mic' },
   { key: 'ajustes', label: 'Ajustes', icon: 'settings-outline' },
@@ -137,6 +139,8 @@ const Shell = (): React.JSX.Element => {
       ) : null}
       {tab === 'actividad' ? null : tab === 'inicio' ? (
         <MusicScreen onOpenPlayer={openPlayerFromContent} />
+      ) : tab === 'buscar' ? (
+        <SearchScreen />
       ) : tab === 'karaoke' ? (
         <KaraokeScreen
           active={false}

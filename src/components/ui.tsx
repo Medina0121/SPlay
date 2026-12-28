@@ -53,7 +53,7 @@ export const Cover = memo(({
     id: track.id,
     uri: peekCoverUri(track) ?? null,
   }));
-  const uri = loaded.id === track.id ? loaded.uri : (peekCoverUri(track) ?? null);
+  const uri = track.coverUrl ?? (loaded.id === track.id ? loaded.uri : (peekCoverUri(track) ?? null));
   useEffect(() => {
     if (peekCoverUri(track) !== undefined) return;
     let alive = true;

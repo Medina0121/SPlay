@@ -69,6 +69,7 @@ import {
   checkServerDetailed,
   createJob,
   createOperationJob,
+  createSearchJob,
   errorCodeOf,
   getCapabilities,
   getJob,
@@ -85,6 +86,11 @@ import {
   clearDownloadNotification,
 } from '../services/notifications';
 import type { JobDetail, JobTrack } from '../types';
+import {
+  catalogTitleOf,
+  findInLibrary,
+  type CatalogTrack,
+} from '../services/searchCore';
 
 export type ServerMode =
   | 'unknown'
@@ -119,6 +125,10 @@ type OperationsState = {
   message: string | null;
   clearMessage: () => void;
   startDownload: (url: string, trackDestFolder?: string | null) => Promise<void>;
+  startSearchDownload: (
+    track: CatalogTrack,
+    destFolder: string | null,
+  ) => Promise<void>;
   checkPlaylist: (localId: string) => Promise<void>;
   refreshPlaylist: (localId: string) => Promise<void>;
   repairPlaylist: (
@@ -590,9 +600,14 @@ export const OperationsProvider = ({
         const targetPlaylist = op.playlistLocalId
           ? findPlaylist(current.manifest, op.playlistLocalId)
           : null;
-        const folder = isTrack
-          ? null
-          : sanitizeFolderName(
+        const folder =
+          op.destFolder !== undefined
+            ? op.destFolder
+              ? sanitizeFolderName(op.destFolder)
+              : null
+            : isTrack
+              ? null
+              : sanitizeFolderName(
               targetPlaylist?.folder ??
                 job.collection?.folder ??
                 job.collection?.name ??
@@ -690,6 +705,36 @@ export const OperationsProvider = ({
       setActiveBoth(null);
       finishingRef.current = null;
       refreshCapabilities().catch(() => undefined);
+      // Buscar: al quedar guardada, suena completa. El rescan ya
+      // corrió; se espera a que la biblioteca la refleje.
+      if (op.autoplayTitle && importedCount > 0 && status !== 'failed') {
+        for (let attempt = 0; attempt < 10; attempt += 1) {
+          const found = findInLibrary(
+            {
+              deezerId: 0,
+              title: op.autoplayTitle,
+              version: null,
+              artist: op.playlistName,
+              album: null,
+              albumId: null,
+              durationSec: null,
+              isrc: null,
+              coverUrl: null,
+              previewUrl: null,
+              readable: true,
+              explicit: false,
+            },
+            appRef.current.collections,
+          );
+          if (found) {
+            appRef.current.playTrack([found], 0);
+            break;
+          }
+          await new Promise<void>((resolve) => {
+            setTimeout(resolve, 300);
+          });
+        }
+      }
       if (status === 'done') {
         setMessage(
           op.kind === 'check'
@@ -930,6 +975,8 @@ export const OperationsProvider = ({
       playlist: ManifestPlaylist | null;
       playlistName: string;
       actions: { songId: string; type: RepairActionType }[];
+      searchTrack?: CatalogTrack;
+      destFolder?: string | null;
     }): Promise<void> => {
       const current = appRef.current;
       const existing = activeRef.current;
@@ -1033,7 +1080,11 @@ export const OperationsProvider = ({
       // servidor manda sobre la espera local guardada (reinicio,
       // circuito vencido o PO token recién activo).
       const fresh = await refreshCapabilities();
-      const decision = operationStartDecision({
+      // Buscar no se bloquea por el circuito de YouTube: el
+      // servidor decide por pista y el rescate puede resolverla.
+      const decision = input.searchTrack
+        ? { allowed: true as const, actions: input.actions, message: null }
+        : operationStartDecision({
         kind: input.kind,
         actions: input.actions,
         mode: fresh.mode,
@@ -1043,8 +1094,8 @@ export const OperationsProvider = ({
           historyRef.current,
           Date.now(),
         ),
-        now: Date.now(),
-      });
+          now: Date.now(),
+        });
       if (!decision.allowed) {
         setMessage(decision.message);
         return;
@@ -1052,6 +1103,7 @@ export const OperationsProvider = ({
       const actions = decision.actions;
       setMessage(null);
       const useV2 =
+        !input.searchTrack &&
         fresh.mode === 'v2' &&
         (fresh.caps === null || fresh.caps.operations.includes(input.kind));
       if (!useV2 && input.kind !== 'download') {
@@ -1077,12 +1129,23 @@ export const OperationsProvider = ({
         nextAttemptAt: null,
         egressId: null,
         legacy: !useV2,
+        destFolder: input.searchTrack ? (input.destFolder ?? null) : undefined,
+        autoplayTitle: input.searchTrack
+          ? catalogTitleOf(input.searchTrack)
+          : null,
       };
       setActiveBoth(op);
       startDownloadNotification({ done: 0, total: 0 });
       try {
-        const created = useV2
-          ? await createOperationJob(
+        const created = input.searchTrack
+          ? await createSearchJob(
+              current.baseUrl,
+              input.searchTrack,
+              op.clientOperationId,
+              current.settings.accessCode,
+            )
+          : useV2
+            ? await createOperationJob(
               current.baseUrl,
               {
                 url: input.url,
@@ -1207,6 +1270,23 @@ export const OperationsProvider = ({
         playlistName:
           ref.kind === 'track' ? 'Canción' : ref.kind === 'album' ? 'Álbum' : 'Playlist',
         actions: [],
+      });
+    },
+    [runOperation],
+  );
+
+  const startSearchDownload = useCallback(
+    async (track: CatalogTrack, destFolder: string | null): Promise<void> => {
+      await runOperation({
+        kind: 'download',
+        url: `https://www.deezer.com/track/${track.deezerId}`,
+        playlist: null,
+        // playlistName lleva el artista: finishOperation lo usa
+        // para encontrar la pista guardada y reproducirla.
+        playlistName: track.artist,
+        actions: [],
+        searchTrack: track,
+        destFolder,
       });
     },
     [runOperation],
@@ -1742,6 +1822,7 @@ export const OperationsProvider = ({
       message,
       clearMessage: () => setMessage(null),
       startDownload,
+      startSearchDownload,
       checkPlaylist,
       refreshPlaylist,
       repairPlaylist,
@@ -1761,6 +1842,7 @@ export const OperationsProvider = ({
       history,
       message,
       startDownload,
+      startSearchDownload,
       checkPlaylist,
       refreshPlaylist,
       repairPlaylist,

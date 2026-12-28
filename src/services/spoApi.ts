@@ -43,13 +43,24 @@ import {
   buildOperationBody,
   normalizeErrorCode,
   sanitizeEgresses,
+  sanitizeRescueSession,
   serverLyricsStateToLocal,
   trackFilesOf,
 } from './manifestCore';
 import { expoSharedFsOps } from './sharedLibrary';
+import {
+  sanitizeCatalogAlbum,
+  sanitizeCatalogArtist,
+  sanitizeCatalogTrack,
+  type CatalogAlbum,
+  type CatalogArtist,
+  type CatalogTrack,
+  type SearchType,
+} from './searchCore';
 import { placeSharedFile, shouldUseSharedFolder } from './sharedLibraryCore';
 import type {
   EgressHealth,
+  RescueSession,
   KnownTrackPayload,
   OperationKind,
   RepairActionType,
@@ -186,6 +197,84 @@ export const createJob = async (baseUrl: string, url: string, accessCode?: strin
   return body;
 };
 
+// ── Buscar: catálogo del servidor (Deezer público vía spo) ──────
+// La vista previa es una URL temporal de 30 s: se reproduce al
+// momento y nunca se guarda. Descargar crea un job de pista suelta
+// con la metadata del catálogo (sin la preview).
+export type CatalogResults = {
+  tracks: CatalogTrack[];
+  albums: CatalogAlbum[];
+  artists: CatalogArtist[];
+};
+
+const parseCatalogResults = (body: unknown): CatalogResults => {
+  const results =
+    body && typeof body === 'object' && Array.isArray((body as { results?: unknown }).results)
+      ? ((body as { results: unknown[] }).results)
+      : [];
+  return {
+    tracks: results.map(sanitizeCatalogTrack).filter((r): r is CatalogTrack => r !== null),
+    albums: results.map(sanitizeCatalogAlbum).filter((r): r is CatalogAlbum => r !== null),
+    artists: results.map(sanitizeCatalogArtist).filter((r): r is CatalogArtist => r !== null),
+  };
+};
+
+export const searchCatalog = async (
+  baseUrl: string,
+  q: string,
+  type: SearchType,
+  accessCode?: string,
+): Promise<CatalogResults> =>
+  parseCatalogResults(
+    await fetchJson(
+      `${baseUrl}/api/search?q=${encodeURIComponent(q)}&type=${type}`,
+      undefined,
+      accessCode,
+    ),
+  );
+
+export const getAlbumTracks = async (
+  baseUrl: string,
+  albumId: number,
+  accessCode?: string,
+): Promise<CatalogTrack[]> =>
+  parseCatalogResults(
+    await fetchJson(`${baseUrl}/api/search/album/${albumId}`, undefined, accessCode),
+  ).tracks;
+
+export const getArtistTop = async (
+  baseUrl: string,
+  artistId: number,
+  accessCode?: string,
+): Promise<CatalogTrack[]> =>
+  parseCatalogResults(
+    await fetchJson(`${baseUrl}/api/search/artist/${artistId}/top`, undefined, accessCode),
+  ).tracks;
+
+export const createSearchJob = async (
+  baseUrl: string,
+  track: CatalogTrack,
+  clientOperationId: string,
+  accessCode?: string,
+): Promise<CreatedJob> =>
+  (await fetchJson(`${baseUrl}/api/jobs`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      searchTrack: {
+        deezerId: track.deezerId,
+        title: track.title,
+        version: track.version,
+        artist: track.artist,
+        album: track.album,
+        durationSec: track.durationSec,
+        isrc: track.isrc,
+        coverUrl: track.coverUrl,
+        clientOperationId,
+      },
+    }),
+  }, accessCode)) as CreatedJob;
+
 export const getJob = async (baseUrl: string, id: string, accessCode?: string): Promise<JobDetail> =>
   (await fetchJson(`${baseUrl}/api/jobs/${id}`, undefined, accessCode)) as JobDetail;
 
@@ -210,6 +299,9 @@ export type Capabilities = {
   // servidor viejo sin youtube.egresses: se conserva la espera
   // local clásica. Arreglo = el servidor encola y espera solo.
   youtubeEgresses: EgressHealth[] | null;
+  // Vencimiento estimado de la sesión de rescate (servidor nuevo);
+  // null = servidor viejo o sin dato: sin aviso.
+  rescueSession: RescueSession | null;
 };
 
 export const getCapabilities = async (
@@ -246,6 +338,10 @@ export const getCapabilities = async (
       youtube.botCheck && typeof youtube.botCheck === 'object'
         ? (youtube.botCheck as Record<string, unknown>)
         : null;
+    const deezer =
+      body.deezer && typeof body.deezer === 'object'
+        ? (body.deezer as Record<string, unknown>)
+        : {};
     return {
       apiVersion: typeof body.apiVersion === 'number' ? body.apiVersion : 1,
       operations: ops.length > 0 ? ops : ['download'],
@@ -271,6 +367,7 @@ export const getCapabilities = async (
       youtubeBotCheckRetryAt:
         botCheck && typeof botCheck.retryAt === 'string' ? botCheck.retryAt : null,
       youtubeEgresses: sanitizeEgresses(youtube.egresses ?? body.egresses),
+      rescueSession: sanitizeRescueSession(deezer.session),
     };
   } catch (err) {
     // 404 = servidor viejo sin v2. Otro error (401/red) se propaga

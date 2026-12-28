@@ -1,0 +1,44 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  findInLibrary,
+  formatDuration,
+  previewTrackOf,
+  sanitizeCatalogTrack,
+} from '../src/services/searchCore.ts';
+
+const track = {
+  deezerId: 1, title: 'Animals', version: null, artist: 'Martin Garrix',
+  album: 'Animals', albumId: 2, durationSec: 304, isrc: 'NLZ541300467',
+  coverUrl: 'https://cdn.example/c.jpg', previewUrl: 'https://prev.example/30.mp3',
+  readable: true, explicit: false,
+};
+const local = {
+  id: 'x', legacyId: 'x', songId: null, playlistLocalId: null,
+  title: 'Animals', artist: 'Martin Garrix, Otro', collection: 'Banda',
+  uri: 'content://x', fileName: 'a.mp3', lyricsUri: null,
+  plainLyricsUri: null, source: 'carpeta',
+};
+
+describe('searchCore', () => {
+  it('sanea resultados y descarta basura', () => {
+    assert.equal(sanitizeCatalogTrack(track).title, 'Animals');
+    assert.equal(sanitizeCatalogTrack({ title: 'x' }), null);
+    assert.equal(sanitizeCatalogTrack(null), null);
+  });
+  it('ya en tu biblioteca por título+primer artista', () => {
+    const collections = [{ name: 'Banda', folder: 'Banda', playlistLocalId: null, tracks: [local] }];
+    assert.equal(findInLibrary(track, collections)?.id, 'x');
+    assert.equal(findInLibrary({ ...track, title: 'Otra' }, collections), null);
+  });
+  it('vista previa sintética sin contar como biblioteca', () => {
+    const preview = previewTrackOf(track);
+    assert.equal(preview.preview, true);
+    assert.equal(preview.collection, 'Vista previa');
+    assert.equal(previewTrackOf({ ...track, previewUrl: null }), null);
+  });
+  it('duración legible', () => {
+    assert.equal(formatDuration(304), '5:04');
+    assert.equal(formatDuration(null), null);
+  });
+});
