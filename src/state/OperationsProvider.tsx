@@ -98,6 +98,7 @@ export type ServerMode =
   | 'legacy'
   | 'unauthorized'
   | 'offline'
+  | 'timeout'
   | 'unpaired'
   | 'error';
 
@@ -229,42 +230,52 @@ export const OperationsProvider = ({
 
   const refreshCapabilities = useCallback(
     async (): Promise<{ mode: ServerMode; caps: Capabilities | null }> => {
+      const attempt = async (): Promise<{ mode: ServerMode; caps: Capabilities | null }> => {
       const { baseUrl, settings } = appRef.current;
       if (!baseUrl) {
-        setServerMode('unpaired');
-        capabilitiesRef.current = null;
-        setCapabilities(null);
-        return { mode: 'unpaired', caps: null };
-      }
-      try {
-        const caps = await getCapabilities(baseUrl, settings.accessCode);
-        if (caps && caps.apiVersion >= 2) {
-          capabilitiesRef.current = caps;
-          setCapabilities(caps);
-          setServerMode('v2');
-          return { mode: 'v2', caps };
+          setServerMode('unpaired');
+          capabilitiesRef.current = null;
+          setCapabilities(null);
+          return { mode: 'unpaired', caps: null };
         }
-        // Sin capabilities (404): servidor viejo. Se confirma salud
-        // con la ruta clásica, distinguiendo código rechazado.
-        const check = await checkServerDetailed(baseUrl, settings.accessCode);
-        capabilitiesRef.current = null;
-        setCapabilities(null);
-        const mode: ServerMode = serverModeForProbe(check.status, check.online);
-        setServerMode(mode);
-        return { mode, caps: null };
-      } catch (err) {
-        // Capabilities respondió 401/403: hay servidor, falta el
-        // código o no es correcto. No es un problema de conexión.
-        capabilitiesRef.current = null;
-        setCapabilities(null);
-        const status =
-          err && typeof err === 'object' && 'status' in err
-            ? Number((err as { status: unknown }).status) || null
-            : null;
-        const mode: ServerMode = serverModeForProbe(status, false);
-        setServerMode(mode);
-        return { mode, caps: null };
+        try {
+          const caps = await getCapabilities(baseUrl, settings.accessCode);
+          if (caps && caps.apiVersion >= 2) {
+            capabilitiesRef.current = caps;
+            setCapabilities(caps);
+            setServerMode('v2');
+            return { mode: 'v2', caps };
+          }
+          // Sin capabilities (404): servidor viejo. Se confirma salud
+          // con la ruta clásica, distinguiendo código rechazado.
+          const check = await checkServerDetailed(baseUrl, settings.accessCode);
+          capabilitiesRef.current = null;
+          setCapabilities(null);
+          const mode: ServerMode = serverModeForProbe(check.status, check.online, check.errorCode);
+          setServerMode(mode);
+          return { mode, caps: null };
+        } catch (err) {
+          // Capabilities respondió 401/403: hay servidor, falta el
+          // código o no es correcto. No es un problema de conexión.
+          capabilitiesRef.current = null;
+          setCapabilities(null);
+          const status =
+            err && typeof err === 'object' && 'status' in err
+              ? Number((err as { status: unknown }).status) || null
+              : null;
+          const mode: ServerMode = serverModeForProbe(status, false, errorCodeOf(err));
+          setServerMode(mode);
+          return { mode, caps: null };
       }
+      };
+      const first = await attempt();
+      // Un reintento único ante tardanza/sin respuesta: el primer
+      // golpe por el túnel es el lento (DNS/TLS fríos, caída de
+      // IPv6 a IPv4); el segundo suele ir caliente.
+      if (first.mode === 'offline' || first.mode === 'timeout') {
+        return attempt();
+      }
+      return first;
     },
     [],
   );
@@ -1419,7 +1430,9 @@ export const OperationsProvider = ({
               ? 'El servidor de casa aún no admite revisión, así que vincular sin descargar todo no es posible todavía. La descarga clásica a la misma carpeta sigue disponible y no sobrescribe.'
               : fresh.mode === 'error'
                 ? 'El servidor de casa respondió con un error. Se espera un rato y se reintenta.'
-                : 'Sin conexión con el servicio de descargas. Se revisa la conexión y se reintenta.',
+                : fresh.mode === 'timeout'
+                  ? 'El servidor de casa tarda en responder. Se reintenta.'
+                  : 'Sin conexión con el servicio de descargas. Se revisa la conexión y se reintenta.',
         );
         return null;
       }

@@ -270,6 +270,9 @@ test('401 es código rechazado, no sin conexión', () => {
   assert.equal(serverModeForProbe(429, false), 'error');
   assert.equal(serverModeForProbe(500, false), 'error');
   assert.equal(serverModeForProbe(0, false), 'offline');
+  // Tardanza (abort por timeout) no es sin conexión.
+  assert.equal(serverModeForProbe(0, false, 'timeout'), 'timeout');
+  assert.equal(serverModeForProbe(null, false, 'timeout'), 'timeout');
 });
 
 test('códigos del servidor en mayúsculas se traducen, nunca a sin conexión', () => {
@@ -311,6 +314,8 @@ test('códigos del servidor en mayúsculas se traducen, nunca a sin conexión', 
 
 test('errores humanos y operación saneada', () => {
   assert.match(humanError('unauthorized'), /código de acceso/);
+  assert.match(humanError('timeout'), /tarda en responder/);
+  assert.doesNotMatch(humanError('timeout'), /Sin conexión/);
   assert.equal(sanitizeActiveOperation({ nope: true }), null);
   const op = sanitizeActiveOperation({
     clientOperationId: 'op1', kind: 'refresh', phase: 'downloading', total: 3,
@@ -468,6 +473,13 @@ test('arranque: capabilities frescas reconcilian espera vieja y nunca callan', (
   assert.equal(offline.reason, 'offline');
   assert.match(offline.message, /Sin conexión/);
   assert.doesNotMatch(offline.message, /YouTube bloqueó/);
+  const slow = operationStartDecision({
+    kind: 'repair', actions, mode: 'timeout', caps: null, localRetryAt: local, now,
+  });
+  assert.equal(slow.allowed, false);
+  assert.equal(slow.reason, 'timeout');
+  assert.match(slow.message, /tarda en responder/);
+  assert.doesNotMatch(slow.message, /Sin conexión/);
   // En reparación mixta solo viaja la letra durante el bloqueo.
   const mixed = operationStartDecision({
     kind: 'repair', mode: 'v2', localRetryAt: local, now, caps: null,

@@ -1187,7 +1187,7 @@ export type OperationStartDecision =
     }
   | {
       allowed: false;
-      reason: 'bot-check' | 'offline' | 'unauthorized' | 'legacy' | 'unpaired' | 'error';
+      reason: 'bot-check' | 'offline' | 'timeout' | 'unauthorized' | 'legacy' | 'unpaired' | 'error';
       retryAt: number | null;
       message: string;
     };
@@ -1590,7 +1590,7 @@ export const operationWaitText = (
 export const operationStartDecision = (input: {
   kind: OperationKind;
   actions: { songId: string; type: RepairActionType }[];
-  mode: 'unknown' | 'v2' | 'legacy' | 'unauthorized' | 'offline' | 'unpaired' | 'error';
+  mode: 'unknown' | 'v2' | 'legacy' | 'unauthorized' | 'offline' | 'timeout' | 'unpaired' | 'error';
   caps: BotCheckCapabilities | null;
   localRetryAt: number | null;
   now: number;
@@ -1609,6 +1609,14 @@ export const operationStartDecision = (input: {
       reason: 'unauthorized',
       retryAt: null,
       message: 'Falta el código de acceso o no es correcto. Se escribe en Ajustes, Descargas, y se reintenta.',
+    };
+  }
+  if (input.mode === 'timeout') {
+    return {
+      allowed: false,
+      reason: 'timeout',
+      retryAt: null,
+      message: 'El servidor de casa tarda en responder. Se reintenta.',
     };
   }
   if (input.mode === 'offline' || input.mode === 'unknown') {
@@ -1834,14 +1842,17 @@ export const normalizeErrorCode = (
 // en la app instalada. La UI debe pedir el código, no culpar la red.
 // Igual con cualquier otro status: si hubo respuesta HTTP, el modo
 // es 'error', no 'offline'.
-export type ServerProbeMode = 'legacy' | 'unauthorized' | 'offline' | 'error';
+export type ServerProbeMode = 'legacy' | 'unauthorized' | 'offline' | 'timeout' | 'error';
 export const serverModeForProbe = (
   status: number | null,
   online: boolean,
+  errorCode?: string | null,
 ): ServerProbeMode =>
-  status === 401 || status === 403
-    ? 'unauthorized'
-    : online
+  errorCode === 'timeout'
+    ? 'timeout'
+    : status === 401 || status === 403
+      ? 'unauthorized'
+      : online
       ? 'legacy'
       : status !== null && status > 0
         ? 'error'
@@ -1854,6 +1865,8 @@ export const humanError = (errorCode: string | null): string => {
       return 'El código de acceso no es correcto. Se revisa en Ajustes, Descargas.';
     case 'not-paired':
       return 'Este dispositivo aún no está emparejado con el servidor de casa. La invitación se pega en Ajustes, Descargas.';
+    case 'timeout':
+      return 'El servidor de casa tarda en responder. Se reintenta.';
     case 'offline':
     case 'network':
       return 'Sin conexión con el servicio de descargas. Se revisa la conexión y se reintenta.';
@@ -1901,8 +1914,6 @@ export const humanError = (errorCode: string | null): string => {
       return 'Esa operación ya no está en el servidor de casa. Se puede pedir de nuevo desde la playlist.';
     case 'job-state':
       return 'Esa operación ya cambió de estado en el servidor de casa. Se revisa en Actividad.';
-    case 'timeout':
-      return 'La operación tardó demasiado y se detuvo. Se reintenta en un rato.';
     case 'interrupted':
       return 'La operación quedó interrumpida antes de terminar. Se puede reintentar desde la playlist.';
     case 'download-failed':

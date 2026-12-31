@@ -111,14 +111,26 @@ export const errorCodeOf = (err: unknown): string => {
 };
 
 const TIMEOUT_MS = 8000;
+// Capabilities/health y Buscar toleran redes lentas (IPv6 roto que
+// cae a IPv4 tras segundos): 20 s antes de declarar tardanza.
+const SLOW_TIMEOUT_MS = 20_000;
 
 export const ACCESS_CODE_HEADER = 'x-spo-access-code';
 const authHeaders = (accessCode?: string): Record<string, string> =>
   accessCode?.trim() ? { [ACCESS_CODE_HEADER]: accessCode.trim() } : {};
 
-const fetchJson = async (url: string, init?: RequestInit, accessCode?: string): Promise<unknown> => {
+const fetchJson = async (
+  url: string,
+  init?: RequestInit,
+  accessCode?: string,
+  timeoutMs: number = TIMEOUT_MS,
+): Promise<unknown> => {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
   try {
     const res = await fetch(url, { ...init, headers: { ...authHeaders(accessCode), ...(init?.headers as Record<string,string> | undefined) }, signal: controller.signal });
     const body = (await res.json().catch(() => null)) as {
@@ -136,6 +148,16 @@ const fetchJson = async (url: string, init?: RequestInit, accessCode?: string): 
     return body;
   } catch (err) {
     if (err instanceof SpoApiError) throw err;
+    if (timedOut) {
+      // Tardanza no es falta de conexión: código propio para que la
+      // UI nombre la causa real.
+      throw new SpoApiError(
+        'El servidor de casa tarda en responder. Se reintenta.',
+        0,
+        null,
+        'timeout',
+      );
+    }
     throw new SpoApiError(
       'No se pudo conectar con el servicio de descargas. Revisa tu conexión y el código de acceso en Ajustes.',
       0,
@@ -145,19 +167,24 @@ const fetchJson = async (url: string, init?: RequestInit, accessCode?: string): 
   }
 };
 
-export type ServerCheck = { online: boolean; status: number | null };
+export type ServerCheck = {
+  online: boolean;
+  status: number | null;
+  errorCode: string | null;
+};
 
 export const checkServerDetailed = async (
   baseUrl: string,
   accessCode?: string,
 ): Promise<ServerCheck> => {
   try {
-    await fetchJson(`${baseUrl}/api/jobs`, undefined, accessCode);
-    return { online: true, status: 200 };
+    await fetchJson(`${baseUrl}/api/jobs`, undefined, accessCode, SLOW_TIMEOUT_MS);
+    return { online: true, status: 200, errorCode: null };
   } catch (err) {
     return {
       online: false,
       status: err instanceof SpoApiError ? err.status : null,
+      errorCode: errorCodeOf(err),
     };
   }
 };
@@ -229,7 +256,7 @@ export const searchCatalog = async (
     await fetchJson(
       `${baseUrl}/api/search?q=${encodeURIComponent(q)}&type=${type}`,
       undefined,
-      accessCode,
+      accessCode, SLOW_TIMEOUT_MS,
     ),
   );
 
@@ -240,7 +267,7 @@ export const getChartTracks = async (
   accessCode?: string,
 ): Promise<CatalogTrack[]> =>
   parseCatalogResults(
-    await fetchJson(`${baseUrl}/api/search/chart`, undefined, accessCode),
+    await fetchJson(`${baseUrl}/api/search/chart`, undefined, accessCode, SLOW_TIMEOUT_MS),
   ).tracks;
 
 export const getAlbumTracks = async (
@@ -249,7 +276,7 @@ export const getAlbumTracks = async (
   accessCode?: string,
 ): Promise<CatalogTrack[]> =>
   parseCatalogResults(
-    await fetchJson(`${baseUrl}/api/search/album/${albumId}`, undefined, accessCode),
+    await fetchJson(`${baseUrl}/api/search/album/${albumId}`, undefined, accessCode, SLOW_TIMEOUT_MS),
   ).tracks;
 
 export const getArtistTop = async (
@@ -258,7 +285,7 @@ export const getArtistTop = async (
   accessCode?: string,
 ): Promise<CatalogTrack[]> =>
   parseCatalogResults(
-    await fetchJson(`${baseUrl}/api/search/artist/${artistId}/top`, undefined, accessCode),
+    await fetchJson(`${baseUrl}/api/search/artist/${artistId}/top`, undefined, accessCode, SLOW_TIMEOUT_MS),
   ).tracks;
 
 export const createSearchJob = async (
@@ -323,7 +350,7 @@ export const getCapabilities = async (
     const body = (await fetchJson(
       `${baseUrl}/api/capabilities`,
       undefined,
-      accessCode,
+      accessCode, SLOW_TIMEOUT_MS,
     )) as Record<string, unknown> | null;
     if (!body || typeof body !== 'object') return null;
     const ops = Array.isArray(body.operations)
