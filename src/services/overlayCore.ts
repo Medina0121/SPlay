@@ -22,3 +22,23 @@ export const dragOffsetOf = (dy: number): number =>
 export const CLOSED_MARGIN = 64;
 export const closedOffsetOf = (windowHeight: number): number =>
   windowHeight + CLOSED_MARGIN;
+
+// Rango de desplazamiento de la hoja en el que el mini se
+// revela: empieza cuando el borde superior de la hoja baja
+// por debajo del techo del mini y termina cuando pasa su
+// base (justo sobre la barra inferior). Ligar la opacidad del
+// mini a este rango hace que reaparezca en cuanto la hoja
+// deja de cubrirlo, sin esperar a que la hoja se desmonte
+// (eso dejaba un hueco vacío ~1 s al minimizar) y sin ver dos
+// reproductores: mientras la hoja cubre la zona, el mini
+// sigue invisible.
+export const miniRevealRangeOf = (
+  shellHeight: number,
+  miniHeight: number,
+  barHeight: number,
+): [number, number] => {
+  // Sin pista el mini mide 0: el rango nunca debe colapsar a
+  // un solo punto, la interpolación necesita dos extremos.
+  const mini = Math.max(1, miniHeight);
+  return [shellHeight - barHeight - mini, shellHeight - barHeight];
+};
