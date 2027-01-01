@@ -42,6 +42,8 @@ import {
   remapStatMap,
   humanError,
   normalizeErrorCode,
+  rescueSessionNotice,
+  sanitizeRescueSession,
   failureDetail,
   sanitizeActiveOperation,
   serverModeForProbe,
@@ -268,6 +270,9 @@ test('401 es código rechazado, no sin conexión', () => {
   assert.equal(serverModeForProbe(429, false), 'error');
   assert.equal(serverModeForProbe(500, false), 'error');
   assert.equal(serverModeForProbe(0, false), 'offline');
+  // Tardanza (abort por timeout) no es sin conexión.
+  assert.equal(serverModeForProbe(0, false, 'timeout'), 'timeout');
+  assert.equal(serverModeForProbe(null, false, 'timeout'), 'timeout');
 });
 
 test('códigos del servidor en mayúsculas se traducen, nunca a sin conexión', () => {
@@ -309,6 +314,8 @@ test('códigos del servidor en mayúsculas se traducen, nunca a sin conexión', 
 
 test('errores humanos y operación saneada', () => {
   assert.match(humanError('unauthorized'), /código de acceso/);
+  assert.match(humanError('timeout'), /tarda en responder/);
+  assert.doesNotMatch(humanError('timeout'), /Sin conexión/);
   assert.equal(sanitizeActiveOperation({ nope: true }), null);
   const op = sanitizeActiveOperation({
     clientOperationId: 'op1', kind: 'refresh', phase: 'downloading', total: 3,
@@ -466,6 +473,13 @@ test('arranque: capabilities frescas reconcilian espera vieja y nunca callan', (
   assert.equal(offline.reason, 'offline');
   assert.match(offline.message, /Sin conexión/);
   assert.doesNotMatch(offline.message, /YouTube bloqueó/);
+  const slow = operationStartDecision({
+    kind: 'repair', actions, mode: 'timeout', caps: null, localRetryAt: local, now,
+  });
+  assert.equal(slow.allowed, false);
+  assert.equal(slow.reason, 'timeout');
+  assert.match(slow.message, /tarda en responder/);
+  assert.doesNotMatch(slow.message, /Sin conexión/);
   // En reparación mixta solo viaja la letra durante el bloqueo.
   const mixed = operationStartDecision({
     kind: 'repair', mode: 'v2', localRetryAt: local, now, caps: null,
@@ -905,4 +919,35 @@ test('activePatchChanges: mismo estado no re-renderiza ni persiste', () => {
   assert.equal(activePatchChanges(prev, { updatedAt: 999 }), false);
   assert.equal(activePatchChanges(prev, { completed: 141 }), true);
   assert.equal(activePatchChanges(prev, { phase: 'importing' }), true);
+});
+
+
+test('aviso de sesión de rescate: solo expiring/expired, sin aviso falso', () => {
+  assert.equal(rescueSessionNotice(null), null);
+  assert.equal(rescueSessionNotice({ state: 'ok', daysLeft: 80 }), null);
+  assert.equal(rescueSessionNotice({ state: 'not-configured', daysLeft: null }), null);
+  assert.equal(rescueSessionNotice({ state: 'disabled', daysLeft: null }), null);
+  assert.match(
+    rescueSessionNotice({ state: 'expiring', daysLeft: 9 }),
+    /vence en unos 9 días; hay que renovarla en el servidor de casa/,
+  );
+  assert.match(
+    rescueSessionNotice({ state: 'expired', daysLeft: -2 }),
+    /venció y hay que renovarla en el servidor de casa/,
+  );
+  assert.deepEqual(sanitizeRescueSession({ state: 'expiring', daysLeft: 9 }), {
+    state: 'expiring',
+    daysLeft: 9,
+  });
+  assert.equal(sanitizeRescueSession('basura'), null);
+  assert.equal(sanitizeRescueSession(null), null);
+});
+
+test('límites del servidor: códigos nuevos con mensaje llano, nunca sin conexión', () => {
+  assert.equal(normalizeErrorCode('TOO_MANY_ACTIVE_JOBS'), 'too-many-active');
+  assert.equal(normalizeErrorCode('SERVER_QUEUE_FULL'), 'queue-full');
+  assert.equal(normalizeErrorCode('SERVER_RESTARTED'), 'interrupted');
+  assert.match(humanError('TOO_MANY_ACTIVE_JOBS'), /Ya hay descargas en curso en este dispositivo/);
+  assert.match(humanError('SERVER_QUEUE_FULL'), /cola de descargas .* está llena/);
+  assert.doesNotMatch(humanError('TOO_MANY_ACTIVE_JOBS'), /Sin conexión/);
 });

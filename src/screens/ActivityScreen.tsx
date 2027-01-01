@@ -23,6 +23,7 @@ import {
   operationKindLabel,
   operationWaitText,
   phaseLabel,
+  rescueSessionNotice,
   type HistoryEntry,
 } from '../services/manifestCore';
 import { parseSpotifyKind } from '../services/spoApi';
@@ -134,8 +135,10 @@ export const ActivityScreen = (): React.JSX.Element => {
           ? 'Servidor de casa · modo clásico'
           : ops.serverMode === 'unauthorized'
             ? 'Falta el código de acceso · Ajustes, Descargas'
-            : ops.serverMode === 'offline'
-              ? 'Sin conexión con el servicio de descargas'
+            : ops.serverMode === 'timeout'
+              ? 'El servidor de casa tarda en responder'
+              : ops.serverMode === 'offline'
+                ? 'Sin conexión con el servicio de descargas'
               : ops.serverMode === 'error'
                 ? 'El servidor respondió con un error'
                 : 'Buscando el servicio de descargas…';
@@ -192,6 +195,12 @@ export const ActivityScreen = (): React.JSX.Element => {
           <Ionicons name="refresh" size={18} color={colors.cyan} />
         </FocusPressable>
       </View>
+
+      {rescueSessionNotice(ops.capabilities?.rescueSession) ? (
+        <Text style={styles.waitText} accessibilityLiveRegion="polite">
+          {rescueSessionNotice(ops.capabilities?.rescueSession)}
+        </Text>
+      ) : null}
 
       {ops.capabilities?.youtubeEgresses &&
       ops.capabilities.youtubeEgresses.length > 0 ? (

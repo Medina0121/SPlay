@@ -42,6 +42,11 @@ const saveDiskCache = (): void => {
   AsyncStorage.setItem(CACHE_KEY, JSON.stringify(diskCache)).catch(() => undefined);
 };
 
+// Paleta ya calculada en esta sesión, sin esperar red ni disco:
+// permite teñir en el primer frame y no saltar de color tarde.
+export const peekCoverPalette = (trackId: string): CoverPalette | null =>
+  memory.get(trackId) ?? null;
+
 export const getCoverPalette = async (track: Track): Promise<CoverPalette> => {
   const hit = memory.get(track.id);
   if (hit) return hit;
@@ -52,7 +57,7 @@ export const getCoverPalette = async (track: Track): Promise<CoverPalette> => {
     return cached;
   }
   try {
-    const uri = await getCoverUri(track);
+    const uri = track.coverUrl ?? (await getCoverUri(track));
     if (uri) {
       const thumb = await manipulateAsync(
         uri,

@@ -8,8 +8,24 @@
 // se escucha una sola vez consultando la pila de interceptores
 // de src/state/backHandler.ts.
 
-import React, { useCallback, useEffect, useState } from 'react';
-import { ActivityIndicator, BackHandler, StyleSheet, Text, View } from 'react-native';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import {
+  ActivityIndicator,
+  Animated,
+  BackHandler,
+  PanResponder,
+  StyleSheet,
+  Text,
+  View,
+  useWindowDimensions,
+  type GestureResponderHandlers,
+} from 'react-native';
+import {
+  closedOffsetOf,
+  dragOffsetOf,
+  miniRevealRangeOf,
+  shouldDismissDrag,
+} from './src/services/overlayCore';
 import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
@@ -19,6 +35,7 @@ import { AppProvider, useApp } from './src/state/AppProvider';
 import { runBackHandlers } from './src/state/backHandler';
 import { MusicScreen } from './src/screens/MusicScreen';
 import { ActivityScreen } from './src/screens/ActivityScreen';
+import { SearchScreen } from './src/screens/SearchScreen';
 import { OperationsProvider } from './src/state/OperationsProvider';
 import { KaraokeScreen } from './src/screens/KaraokeScreen';
 import { SettingsScreen } from './src/screens/SettingsScreen';
@@ -31,16 +48,148 @@ type IconName = React.ComponentProps<typeof Ionicons>['name'];
 
 const TABS: { key: TabKey; label: string; icon: IconName }[] = [
   { key: 'inicio', label: 'Inicio', icon: 'albums' },
+  { key: 'buscar', label: 'Buscar', icon: 'search' },
   { key: 'actividad', label: 'Actividad', icon: 'pulse' },
   { key: 'karaoke', label: 'Karaoke', icon: 'mic' },
   { key: 'ajustes', label: 'Ajustes', icon: 'settings-outline' },
 ];
+
+// Reproductor/karaoke entran como hoja sólida que se desliza:
+// fondo opaco siempre, sin desvanecer la pantalla completa (eso
+// dejaba ver la lista a través, como burbuja translúcida). Un
+// solo valor de desplazamiento para entrada, arrastre y cierre:
+// el gesto continúa donde va, sin saltos de velocidad. Lo pesado
+// de adentro espera a `settled`.
+const AnimatedOverlay = ({
+  closing,
+  offset,
+  onClosed,
+  onDismissRequest,
+  children,
+}: {
+  closing: boolean;
+  // Desplazamiento compartido con el shell: la opacidad del
+  // mini se liga a este mismo valor, así reaparece en cuanto
+  // la hoja deja de cubrir su zona y desaparece cuando la
+  // hoja lo tapa al abrir, sin esperar montaje/desmontaje.
+  offset: Animated.Value;
+  onClosed: () => void;
+  onDismissRequest?: () => void;
+  children: (dragHandlers: GestureResponderHandlers, settled: boolean) => React.ReactNode;
+}): React.JSX.Element => {
+  const { height } = useWindowDimensions();
+  // Cierre con margen más allá de la ventana: la hoja no asoma
+  // ni un píxel bajo la barra inferior al minimizar.
+  const closedOffset = closedOffsetOf(height);
+  const [settled, setSettled] = useState(false);
+  const closedRef = useRef(false);
+
+  // Antes del primer pintado la hoja ya está fuera de pantalla:
+  // el valor compartido puede traer el reposo de un overlay
+  // anterior y no debe verse un frame de hoja cubriendo todo.
+  useLayoutEffect(() => {
+    offset.setValue(closedOffset);
+    // Solo al montar: closedOffset cambia si rota la ventana y
+    // eso no debe teletransportar una hoja ya abierta.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    const spring = Animated.spring(offset, {
+      toValue: 0,
+      stiffness: 190,
+      damping: 27,
+      mass: 0.9,
+      useNativeDriver: true,
+    });
+    spring.start(({ finished }) => {
+      if (finished) setSettled(true);
+    });
+    return () => spring.stop();
+  }, [offset]);
+
+  useEffect(() => {
+    if (!closing) return;
+    // Desmontar sí o sí al terminar: si la primavera se
+    // interrumpe o su cola lenta nunca declara reposo, el
+    // respaldo desmonta igual y la hoja no queda asomando ni
+    // bloqueando toques. Los umbrales de reposo son anchos a
+    // propósito: con el margen, «casi llegó» ya es invisible.
+    const finish = (): void => {
+      if (closedRef.current) return;
+      closedRef.current = true;
+      onClosed();
+    };
+    const spring = Animated.spring(offset, {
+      toValue: closedOffset,
+      stiffness: 230,
+      damping: 30,
+      mass: 0.9,
+      restSpeedThreshold: 24,
+      restDisplacementThreshold: 24,
+      useNativeDriver: true,
+    });
+    spring.start(({ finished }) => {
+      if (finished) finish();
+    });
+    const fallback = setTimeout(finish, 650);
+    return () => {
+      spring.stop();
+      clearTimeout(fallback);
+    };
+  }, [closing, closedOffset, offset, onClosed]);
+
+  const panResponder = useMemo(
+    () =>
+      PanResponder.create({
+      // Solo reclama el gesto si baja claro y vertical: el scroll
+      // de la letra y los botones siguen siendo suyos.
+      onMoveShouldSetPanResponderCapture: (_e, gesture) =>
+        gesture.dy > 14 && Math.abs(gesture.dy) > Math.abs(gesture.dx) * 1.4,
+      onPanResponderMove: (_e, gesture) => {
+        offset.setValue(dragOffsetOf(gesture.dy));
+      },
+      onPanResponderRelease: (_e, gesture) => {
+        if (shouldDismissDrag(gesture.dy, gesture.vy)) {
+          // La hoja sigue bajando desde donde la dejó el dedo;
+          // el cierre de App dispara la misma primavera.
+          onDismissRequest?.();
+        } else {
+          Animated.spring(offset, {
+            toValue: 0,
+            stiffness: 220,
+            damping: 26,
+            useNativeDriver: true,
+          }).start();
+        }
+      },
+      onPanResponderTerminate: () => {
+        Animated.spring(offset, {
+          toValue: 0,
+          stiffness: 220,
+          damping: 26,
+          useNativeDriver: true,
+        }).start();
+      },
+      }),
+    [offset, onDismissRequest],
+  );
+  return (
+    <Animated.View
+      style={[styles.overlay, { transform: [{ translateY: offset }] }]}
+      pointerEvents={closing ? 'none' : 'auto'}
+    >
+      {children(panResponder.panHandlers, settled && !closing)}
+    </Animated.View>
+  );
+};
 
 const Shell = (): React.JSX.Element => {
   const { hydrated, current } = useApp();
   const [tab, setTab] = useState<TabKey>('inicio');
   const [playerOpen, setPlayerOpen] = useState(false);
   const [karaokeFull, setKaraokeFull] = useState(false);
+  const [closingOverlay, setClosingOverlay] = useState<'player' | 'karaoke' | null>(null);
   const [activityVisited, setActivityVisited] = useState(false);
   // Foco TV: al arrancar y al cerrar un overlay se pide foco
   // preferido una vez (pestaña activa o mini-reproductor según
@@ -49,6 +198,28 @@ const Shell = (): React.JSX.Element => {
   const [restoreFocus, setRestoreFocus] = useState(true);
   const [restoreTarget, setRestoreTarget] = useState<'tab' | 'mini'>('tab');
   const overlayOpen = playerOpen || karaokeFull;
+  const { height: windowHeight } = useWindowDimensions();
+  // Alto real del shell dentro del área segura: la hoja y el
+  // mini viven en esas coordenadas, no en las de la ventana
+  // completa con barras del sistema.
+  const [shellHeight, setShellHeight] = useState(windowHeight);
+  // Un solo desplazamiento para hoja y mini: ver AnimatedOverlay.
+  // Arranca lejos de pantalla para que el mini nazca visible.
+  const [sheetOffset] = useState(() => new Animated.Value(10000));
+  // Zona real del mini y la barra, medida en layout: el rango
+  // de revelado sale de ahí, no de constantes adivinadas. Los
+  // valores iniciales solo cubren el primer frame.
+  const [miniHeight, setMiniHeight] = useState(110);
+  const [barHeight, setBarHeight] = useState(isTV ? 12 : 62);
+  const miniOpacity = useMemo(
+    () =>
+      sheetOffset.interpolate({
+        inputRange: miniRevealRangeOf(shellHeight, miniHeight, barHeight),
+        outputRange: [0, 1],
+        extrapolate: 'clamp',
+      }),
+    [sheetOffset, shellHeight, miniHeight, barHeight],
+  );
 
   const openPlayer = useCallback((from: 'tab' | 'mini'): void => {
     setRestoreTarget(from);
@@ -58,7 +229,11 @@ const Shell = (): React.JSX.Element => {
   const openPlayerFromContent = useCallback((): void => openPlayer('tab'), [openPlayer]);
   const openPlayerFromMini = useCallback((): void => openPlayer('mini'), [openPlayer]);
   const closePlayer = useCallback((): void => {
+    setClosingOverlay('player');
+  }, []);
+  const finishClosePlayer = useCallback((): void => {
     setPlayerOpen(false);
+    setClosingOverlay(null);
     setRestoreFocus(true);
   }, []);
   const openKaraokeFull = useCallback((): void => {
@@ -68,7 +243,11 @@ const Shell = (): React.JSX.Element => {
     setKaraokeFull(true);
   }, []);
   const closeKaraokeFull = useCallback((): void => {
+    setClosingOverlay('karaoke');
+  }, []);
+  const finishCloseKaraoke = useCallback((): void => {
     setKaraokeFull(false);
+    setClosingOverlay(null);
     setRestoreFocus(true);
   }, []);
   const clearRestoreFocus = useCallback((): void => setRestoreFocus(false), []);
@@ -137,6 +316,8 @@ const Shell = (): React.JSX.Element => {
       ) : null}
       {tab === 'actividad' ? null : tab === 'inicio' ? (
         <MusicScreen onOpenPlayer={openPlayerFromContent} />
+      ) : tab === 'buscar' ? (
+        <SearchScreen />
       ) : tab === 'karaoke' ? (
         <KaraokeScreen
           active={false}
@@ -189,24 +370,50 @@ const Shell = (): React.JSX.Element => {
       </View>
       <View style={styles.tvMain}>
         {screen}
-        <MiniPlayer
-          onOpen={openPlayerFromMini}
-          preferredFocus={miniPreferred}
-          onPreferredFocus={clearRestoreFocus}
-        />
+        <Animated.View
+          style={{ opacity: overlayOpen ? miniOpacity : 1 }}
+          onLayout={(event) => setMiniHeight(event.nativeEvent.layout.height)}
+          pointerEvents={overlayOpen ? 'none' : 'auto'}
+          accessibilityElementsHidden={overlayOpen}
+          importantForAccessibility={overlayOpen ? 'no-hide-descendants' : 'auto'}
+        >
+          <MiniPlayer
+            onOpen={openPlayerFromMini}
+            preferredFocus={miniPreferred}
+            onPreferredFocus={clearRestoreFocus}
+          />
+        </Animated.View>
       </View>
     </View>
   ) : (
     <>
       <View style={styles.main}>{screen}</View>
-      <MiniPlayer
-        onOpen={openPlayerFromMini}
-        preferredFocus={miniPreferred}
-        onPreferredFocus={clearRestoreFocus}
-      />
-      <View style={styles.pillBar} accessibilityRole="tablist">
-        {TABS.filter((t) => t.key !== 'ajustes').map(tabButton)}
-        {tabButton(TABS[3])}
+      {/* El mini es la misma hoja en su forma chica: su opacidad
+          va ligada al desplazamiento de la hoja, así se apaga
+          cuando la hoja lo cubre al abrir y reaparece en cuanto
+          la hoja baja por debajo de su zona al minimizar, sin
+          hueco vacío esperando el desmontaje y sin dos
+          reproductores a la vez. Opacidad, no display: el
+          layout de la lista no se mueve. */}
+      <Animated.View
+        style={{ opacity: overlayOpen ? miniOpacity : 1 }}
+        onLayout={(event) => setMiniHeight(event.nativeEvent.layout.height)}
+        pointerEvents={overlayOpen ? 'none' : 'auto'}
+        accessibilityElementsHidden={overlayOpen}
+        importantForAccessibility={overlayOpen ? 'no-hide-descendants' : 'auto'}
+      >
+        <MiniPlayer
+          onOpen={openPlayerFromMini}
+          preferredFocus={miniPreferred}
+          onPreferredFocus={clearRestoreFocus}
+        />
+      </Animated.View>
+      <View
+        style={styles.pillBar}
+        accessibilityRole="tablist"
+        onLayout={(event) => setBarHeight(event.nativeEvent.layout.height)}
+      >
+        {TABS.map(tabButton)}
       </View>
     </>
   );
@@ -214,7 +421,8 @@ const Shell = (): React.JSX.Element => {
   return (
     <SafeAreaView style={styles.root}>
       <View
-        style={overlayOpen ? styles.hidden : styles.main}
+        style={styles.main}
+        onLayout={(event) => setShellHeight(event.nativeEvent.layout.height)}
         pointerEvents={overlayOpen ? 'none' : 'auto'}
         accessibilityElementsHidden={overlayOpen}
         importantForAccessibility={overlayOpen ? 'no-hide-descendants' : 'auto'}
@@ -222,13 +430,25 @@ const Shell = (): React.JSX.Element => {
         {shell}
       </View>
       {karaokeFull ? (
-        <View style={styles.overlay}>
-          <KaraokeScreen active visible onExit={closeKaraokeFull} />
-        </View>
+        <AnimatedOverlay closing={closingOverlay === 'karaoke'} offset={sheetOffset} onClosed={finishCloseKaraoke}>
+          {() => <KaraokeScreen active visible onExit={closeKaraokeFull} />}
+        </AnimatedOverlay>
       ) : playerOpen ? (
-        <View style={styles.overlay}>
-          <PlayerScreen onClose={closePlayer} onKaraoke={openKaraokeFull} />
-        </View>
+        <AnimatedOverlay
+          closing={closingOverlay === 'player'}
+          offset={sheetOffset}
+          onClosed={finishClosePlayer}
+          onDismissRequest={closePlayer}
+        >
+          {(dragHandlers, settled) => (
+            <PlayerScreen
+              onClose={closePlayer}
+              onKaraoke={openKaraokeFull}
+              dragHandlers={dragHandlers}
+              settled={settled}
+            />
+          )}
+        </AnimatedOverlay>
       ) : null}
       <UpdateChecker />
     </SafeAreaView>
@@ -254,7 +474,26 @@ const styles = StyleSheet.create({
   hidden: { display: 'none' },
   // En flujo normal (shell oculto con display:none): respeta el
   // área segura igual que antes de ser overlay.
-  overlay: { flex: 1 },
+  // Hoja sólida: opaca, esquinas superiores redondeadas y borde
+  // propio; nada se transparenta salvo las esquinas al deslizar.
+  overlay: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+    backgroundColor: colors.bg,
+    borderTopLeftRadius: 24,
+    borderTopRightRadius: 24,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.border,
+    overflow: 'hidden',
+    elevation: 24,
+    shadowColor: '#000000',
+    shadowOpacity: 0.55,
+    shadowRadius: 24,
+    shadowOffset: { width: 0, height: -8 },
+  },
   loading: { flex: 1, alignItems: 'center', justifyContent: 'center', gap: 16 },
   loadingText: { color: colors.muted, fontSize: sizes.bodyFont },
   tvRow: { flex: 1, flexDirection: 'row' },
@@ -292,8 +531,8 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     gap: 2,
     minHeight: 52,
-    minWidth: 64,
-    paddingHorizontal: 14,
+    minWidth: 58,
+    paddingHorizontal: 8,
     paddingVertical: 6,
     borderRadius: 999,
   },

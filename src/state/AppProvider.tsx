@@ -559,7 +559,7 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
   // acumula. Al pasar el umbral (30 s o la mitad, lo menor) se
   // suma 1 y lastAt queda en ese momento: eso alimenta Más
   // escuchadas (count) y Recientes (lastAt) sin mezclarlos.
-  const statsTrackId = current?.id;
+  const statsTrackId = current && !current.preview ? current.id : undefined;
   useEffect(() => {
     if (!statsTrackId) return;
     const session = playSessionRef.current;

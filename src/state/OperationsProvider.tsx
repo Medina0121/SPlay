@@ -69,6 +69,7 @@ import {
   checkServerDetailed,
   createJob,
   createOperationJob,
+  createSearchJob,
   errorCodeOf,
   getCapabilities,
   getJob,
@@ -85,6 +86,11 @@ import {
   clearDownloadNotification,
 } from '../services/notifications';
 import type { JobDetail, JobTrack } from '../types';
+import {
+  catalogTitleOf,
+  findInLibrary,
+  type CatalogTrack,
+} from '../services/searchCore';
 
 export type ServerMode =
   | 'unknown'
@@ -92,6 +98,7 @@ export type ServerMode =
   | 'legacy'
   | 'unauthorized'
   | 'offline'
+  | 'timeout'
   | 'unpaired'
   | 'error';
 
@@ -119,6 +126,10 @@ type OperationsState = {
   message: string | null;
   clearMessage: () => void;
   startDownload: (url: string, trackDestFolder?: string | null) => Promise<void>;
+  startSearchDownload: (
+    track: CatalogTrack,
+    destFolder: string | null,
+  ) => Promise<void>;
   checkPlaylist: (localId: string) => Promise<void>;
   refreshPlaylist: (localId: string) => Promise<void>;
   repairPlaylist: (
@@ -219,42 +230,52 @@ export const OperationsProvider = ({
 
   const refreshCapabilities = useCallback(
     async (): Promise<{ mode: ServerMode; caps: Capabilities | null }> => {
+      const attempt = async (): Promise<{ mode: ServerMode; caps: Capabilities | null }> => {
       const { baseUrl, settings } = appRef.current;
       if (!baseUrl) {
-        setServerMode('unpaired');
-        capabilitiesRef.current = null;
-        setCapabilities(null);
-        return { mode: 'unpaired', caps: null };
-      }
-      try {
-        const caps = await getCapabilities(baseUrl, settings.accessCode);
-        if (caps && caps.apiVersion >= 2) {
-          capabilitiesRef.current = caps;
-          setCapabilities(caps);
-          setServerMode('v2');
-          return { mode: 'v2', caps };
+          setServerMode('unpaired');
+          capabilitiesRef.current = null;
+          setCapabilities(null);
+          return { mode: 'unpaired', caps: null };
         }
-        // Sin capabilities (404): servidor viejo. Se confirma salud
-        // con la ruta clásica, distinguiendo código rechazado.
-        const check = await checkServerDetailed(baseUrl, settings.accessCode);
-        capabilitiesRef.current = null;
-        setCapabilities(null);
-        const mode: ServerMode = serverModeForProbe(check.status, check.online);
-        setServerMode(mode);
-        return { mode, caps: null };
-      } catch (err) {
-        // Capabilities respondió 401/403: hay servidor, falta el
-        // código o no es correcto. No es un problema de conexión.
-        capabilitiesRef.current = null;
-        setCapabilities(null);
-        const status =
-          err && typeof err === 'object' && 'status' in err
-            ? Number((err as { status: unknown }).status) || null
-            : null;
-        const mode: ServerMode = serverModeForProbe(status, false);
-        setServerMode(mode);
-        return { mode, caps: null };
+        try {
+          const caps = await getCapabilities(baseUrl, settings.accessCode);
+          if (caps && caps.apiVersion >= 2) {
+            capabilitiesRef.current = caps;
+            setCapabilities(caps);
+            setServerMode('v2');
+            return { mode: 'v2', caps };
+          }
+          // Sin capabilities (404): servidor viejo. Se confirma salud
+          // con la ruta clásica, distinguiendo código rechazado.
+          const check = await checkServerDetailed(baseUrl, settings.accessCode);
+          capabilitiesRef.current = null;
+          setCapabilities(null);
+          const mode: ServerMode = serverModeForProbe(check.status, check.online, check.errorCode);
+          setServerMode(mode);
+          return { mode, caps: null };
+        } catch (err) {
+          // Capabilities respondió 401/403: hay servidor, falta el
+          // código o no es correcto. No es un problema de conexión.
+          capabilitiesRef.current = null;
+          setCapabilities(null);
+          const status =
+            err && typeof err === 'object' && 'status' in err
+              ? Number((err as { status: unknown }).status) || null
+              : null;
+          const mode: ServerMode = serverModeForProbe(status, false, errorCodeOf(err));
+          setServerMode(mode);
+          return { mode, caps: null };
       }
+      };
+      const first = await attempt();
+      // Un reintento único ante tardanza/sin respuesta: el primer
+      // golpe por el túnel es el lento (DNS/TLS fríos, caída de
+      // IPv6 a IPv4); el segundo suele ir caliente.
+      if (first.mode === 'offline' || first.mode === 'timeout') {
+        return attempt();
+      }
+      return first;
     },
     [],
   );
@@ -590,9 +611,14 @@ export const OperationsProvider = ({
         const targetPlaylist = op.playlistLocalId
           ? findPlaylist(current.manifest, op.playlistLocalId)
           : null;
-        const folder = isTrack
-          ? null
-          : sanitizeFolderName(
+        const folder =
+          op.destFolder !== undefined
+            ? op.destFolder
+              ? sanitizeFolderName(op.destFolder)
+              : null
+            : isTrack
+              ? null
+              : sanitizeFolderName(
               targetPlaylist?.folder ??
                 job.collection?.folder ??
                 job.collection?.name ??
@@ -690,6 +716,36 @@ export const OperationsProvider = ({
       setActiveBoth(null);
       finishingRef.current = null;
       refreshCapabilities().catch(() => undefined);
+      // Buscar: al quedar guardada, suena completa. El rescan ya
+      // corrió; se espera a que la biblioteca la refleje.
+      if (op.autoplayTitle && importedCount > 0 && status !== 'failed') {
+        for (let attempt = 0; attempt < 10; attempt += 1) {
+          const found = findInLibrary(
+            {
+              deezerId: 0,
+              title: op.autoplayTitle,
+              version: null,
+              artist: op.playlistName,
+              album: null,
+              albumId: null,
+              durationSec: null,
+              isrc: null,
+              coverUrl: null,
+              previewUrl: null,
+              readable: true,
+              explicit: false,
+            },
+            appRef.current.collections,
+          );
+          if (found) {
+            appRef.current.playTrack([found], 0);
+            break;
+          }
+          await new Promise<void>((resolve) => {
+            setTimeout(resolve, 300);
+          });
+        }
+      }
       if (status === 'done') {
         setMessage(
           op.kind === 'check'
@@ -930,6 +986,8 @@ export const OperationsProvider = ({
       playlist: ManifestPlaylist | null;
       playlistName: string;
       actions: { songId: string; type: RepairActionType }[];
+      searchTrack?: CatalogTrack;
+      destFolder?: string | null;
     }): Promise<void> => {
       const current = appRef.current;
       const existing = activeRef.current;
@@ -1033,7 +1091,11 @@ export const OperationsProvider = ({
       // servidor manda sobre la espera local guardada (reinicio,
       // circuito vencido o PO token recién activo).
       const fresh = await refreshCapabilities();
-      const decision = operationStartDecision({
+      // Buscar no se bloquea por el circuito de YouTube: el
+      // servidor decide por pista y el rescate puede resolverla.
+      const decision = input.searchTrack
+        ? { allowed: true as const, actions: input.actions, message: null }
+        : operationStartDecision({
         kind: input.kind,
         actions: input.actions,
         mode: fresh.mode,
@@ -1043,8 +1105,8 @@ export const OperationsProvider = ({
           historyRef.current,
           Date.now(),
         ),
-        now: Date.now(),
-      });
+          now: Date.now(),
+        });
       if (!decision.allowed) {
         setMessage(decision.message);
         return;
@@ -1052,6 +1114,7 @@ export const OperationsProvider = ({
       const actions = decision.actions;
       setMessage(null);
       const useV2 =
+        !input.searchTrack &&
         fresh.mode === 'v2' &&
         (fresh.caps === null || fresh.caps.operations.includes(input.kind));
       if (!useV2 && input.kind !== 'download') {
@@ -1077,12 +1140,23 @@ export const OperationsProvider = ({
         nextAttemptAt: null,
         egressId: null,
         legacy: !useV2,
+        destFolder: input.searchTrack ? (input.destFolder ?? null) : undefined,
+        autoplayTitle: input.searchTrack
+          ? catalogTitleOf(input.searchTrack)
+          : null,
       };
       setActiveBoth(op);
       startDownloadNotification({ done: 0, total: 0 });
       try {
-        const created = useV2
-          ? await createOperationJob(
+        const created = input.searchTrack
+          ? await createSearchJob(
+              current.baseUrl,
+              input.searchTrack,
+              op.clientOperationId,
+              current.settings.accessCode,
+            )
+          : useV2
+            ? await createOperationJob(
               current.baseUrl,
               {
                 url: input.url,
@@ -1207,6 +1281,23 @@ export const OperationsProvider = ({
         playlistName:
           ref.kind === 'track' ? 'Canción' : ref.kind === 'album' ? 'Álbum' : 'Playlist',
         actions: [],
+      });
+    },
+    [runOperation],
+  );
+
+  const startSearchDownload = useCallback(
+    async (track: CatalogTrack, destFolder: string | null): Promise<void> => {
+      await runOperation({
+        kind: 'download',
+        url: `https://www.deezer.com/track/${track.deezerId}`,
+        playlist: null,
+        // playlistName lleva el artista: finishOperation lo usa
+        // para encontrar la pista guardada y reproducirla.
+        playlistName: track.artist,
+        actions: [],
+        searchTrack: track,
+        destFolder,
       });
     },
     [runOperation],
@@ -1339,7 +1430,9 @@ export const OperationsProvider = ({
               ? 'El servidor de casa aún no admite revisión, así que vincular sin descargar todo no es posible todavía. La descarga clásica a la misma carpeta sigue disponible y no sobrescribe.'
               : fresh.mode === 'error'
                 ? 'El servidor de casa respondió con un error. Se espera un rato y se reintenta.'
-                : 'Sin conexión con el servicio de descargas. Se revisa la conexión y se reintenta.',
+                : fresh.mode === 'timeout'
+                  ? 'El servidor de casa tarda en responder. Se reintenta.'
+                  : 'Sin conexión con el servicio de descargas. Se revisa la conexión y se reintenta.',
         );
         return null;
       }
@@ -1742,6 +1835,7 @@ export const OperationsProvider = ({
       message,
       clearMessage: () => setMessage(null),
       startDownload,
+      startSearchDownload,
       checkPlaylist,
       refreshPlaylist,
       repairPlaylist,
@@ -1761,6 +1855,7 @@ export const OperationsProvider = ({
       history,
       message,
       startDownload,
+      startSearchDownload,
       checkPlaylist,
       refreshPlaylist,
       repairPlaylist,

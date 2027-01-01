@@ -189,3 +189,14 @@ export const paletteFromPixels = (pixels: Rgb[]): RealPalette | null => {
     accent: hslToHex(accH, accS, 0.5),
   };
 };
+
+// Tinte translúcido de un hex #rrggbb para lavar superficies
+// (mini-reproductor, fila sonando) sin tapar el texto. Si el
+// color no es hex (fallback hsl), se devuelve tal cual.
+export const hexWithAlpha = (hex: string, alpha: number): string => {
+  if (!/^#[0-9a-fA-F]{6}$/.test(hex)) return hex;
+  const a = Math.round(Math.min(1, Math.max(0, alpha)) * 255)
+    .toString(16)
+    .padStart(2, '0');
+  return `${hex}${a}`;
+};

@@ -14,13 +14,18 @@ import { useProgress } from '../state/AppProvider';
 export const SeekBar = memo(({
   onSeek,
   tvFocusable = false,
+  fallbackDuration,
 }: {
   onSeek: (seconds: number) => void;
+  // Vista previa de 30 s: al terminar, el reproductor reporta
+  // duración 0 y la barra no debe decir 0:00 / 0:00.
+  fallbackDuration?: number;
   // En el mini no gana parada de foco TV; en el reproductor
   // completo sí, para adelantar/retroceder con el control.
   tvFocusable?: boolean;
 }): React.JSX.Element => {
-  const { currentTime, duration } = useProgress();
+  const { currentTime, duration: reportedDuration } = useProgress();
+  const duration = reportedDuration > 0 ? reportedDuration : (fallbackDuration ?? 0);
   const [scrub, setScrub] = useState<number | null>(null);
   const [dragging, setDragging] = useState(false);
   const widthRef = useRef(0);

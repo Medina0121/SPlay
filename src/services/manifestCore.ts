@@ -1009,6 +1009,10 @@ export type ActiveOperation = {
   egressId: string | null;
   // true si corre contra un servidor viejo (descarga clásica).
   legacy: boolean;
+  // Buscar: carpeta destino elegida (null = Descargas/raíz) y
+  // título a reproducir al terminar. undefined = operación normal.
+  destFolder?: string | null;
+  autoplayTitle?: string | null;
 };
 
 // ¿El parche cambia algo visible/persistible? El polling y el SSE
@@ -1183,7 +1187,7 @@ export type OperationStartDecision =
     }
   | {
       allowed: false;
-      reason: 'bot-check' | 'offline' | 'unauthorized' | 'legacy' | 'unpaired' | 'error';
+      reason: 'bot-check' | 'offline' | 'timeout' | 'unauthorized' | 'legacy' | 'unpaired' | 'error';
       retryAt: number | null;
       message: string;
     };
@@ -1586,7 +1590,7 @@ export const operationWaitText = (
 export const operationStartDecision = (input: {
   kind: OperationKind;
   actions: { songId: string; type: RepairActionType }[];
-  mode: 'unknown' | 'v2' | 'legacy' | 'unauthorized' | 'offline' | 'unpaired' | 'error';
+  mode: 'unknown' | 'v2' | 'legacy' | 'unauthorized' | 'offline' | 'timeout' | 'unpaired' | 'error';
   caps: BotCheckCapabilities | null;
   localRetryAt: number | null;
   now: number;
@@ -1605,6 +1609,14 @@ export const operationStartDecision = (input: {
       reason: 'unauthorized',
       retryAt: null,
       message: 'Falta el código de acceso o no es correcto. Se escribe en Ajustes, Descargas, y se reintenta.',
+    };
+  }
+  if (input.mode === 'timeout') {
+    return {
+      allowed: false,
+      reason: 'timeout',
+      retryAt: null,
+      message: 'El servidor de casa tarda en responder. Se reintenta.',
     };
   }
   if (input.mode === 'offline' || input.mode === 'unknown') {
@@ -1753,6 +1765,11 @@ const SERVER_ERROR_CODE_MAP: Record<string, string> = {
   JOB_CANCELLED: 'cancelled',
   JOB_TIMEOUT: 'timeout',
   JOB_ABORTED: 'interrupted',
+  SERVER_RESTARTED: 'interrupted',
+  TOO_MANY_ACTIVE_JOBS: 'too-many-active',
+  INVALID_SEARCH: 'invalid-search',
+  CATALOG_SEARCH_FAILED: 'catalog-failed',
+  SERVER_QUEUE_FULL: 'queue-full',
   PROCESS_TIMEOUT: 'timeout',
   TRACK_SEARCH_TIMEOUT: 'timeout',
   COVER_TIMEOUT: 'timeout',
@@ -1825,14 +1842,17 @@ export const normalizeErrorCode = (
 // en la app instalada. La UI debe pedir el código, no culpar la red.
 // Igual con cualquier otro status: si hubo respuesta HTTP, el modo
 // es 'error', no 'offline'.
-export type ServerProbeMode = 'legacy' | 'unauthorized' | 'offline' | 'error';
+export type ServerProbeMode = 'legacy' | 'unauthorized' | 'offline' | 'timeout' | 'error';
 export const serverModeForProbe = (
   status: number | null,
   online: boolean,
+  errorCode?: string | null,
 ): ServerProbeMode =>
-  status === 401 || status === 403
-    ? 'unauthorized'
-    : online
+  errorCode === 'timeout'
+    ? 'timeout'
+    : status === 401 || status === 403
+      ? 'unauthorized'
+      : online
       ? 'legacy'
       : status !== null && status > 0
         ? 'error'
@@ -1845,11 +1865,21 @@ export const humanError = (errorCode: string | null): string => {
       return 'El código de acceso no es correcto. Se revisa en Ajustes, Descargas.';
     case 'not-paired':
       return 'Este dispositivo aún no está emparejado con el servidor de casa. La invitación se pega en Ajustes, Descargas.';
+    case 'timeout':
+      return 'El servidor de casa tarda en responder. Se reintenta.';
     case 'offline':
     case 'network':
       return 'Sin conexión con el servicio de descargas. Se revisa la conexión y se reintenta.';
     case 'rate-limited':
       return 'Se alcanzó el límite de descargas por ahora. Se reintenta en un rato.';
+    case 'too-many-active':
+      return 'Ya hay descargas en curso en este dispositivo. Se espera a que termine una y se reintenta.';
+    case 'queue-full':
+      return 'La cola de descargas del servidor de casa está llena por ahora. Se espera a que avance y se reintenta.';
+    case 'invalid-search':
+      return 'Se escribe al menos dos letras para buscar.';
+    case 'catalog-failed':
+      return 'No se pudo consultar el catálogo de música. Se reintenta en unos minutos.';
     case YOUTUBE_EGRESS_LIMITED:
       return 'YouTube está limitando esta salida de descarga. No es un problema de la playlist: la operación espera su ventana y reintenta sola.';
     case YOUTUBE_BOT_CHECK:
@@ -1884,8 +1914,6 @@ export const humanError = (errorCode: string | null): string => {
       return 'Esa operación ya no está en el servidor de casa. Se puede pedir de nuevo desde la playlist.';
     case 'job-state':
       return 'Esa operación ya cambió de estado en el servidor de casa. Se revisa en Actividad.';
-    case 'timeout':
-      return 'La operación tardó demasiado y se detuvo. Se reintenta en un rato.';
     case 'interrupted':
       return 'La operación quedó interrumpida antes de terminar. Se puede reintentar desde la playlist.';
     case 'download-failed':
@@ -1909,6 +1937,40 @@ export const humanError = (errorCode: string | null): string => {
     default:
       return 'No se pudo completar. Se reintenta en unos minutos.';
   }
+};
+
+// Aviso discreto de la sesión de rescate (capabilities.deezer.session
+// del servidor): solo cuando vence pronto o ya venció la estimación.
+// Sin fecha configurada, servidor viejo o estado ok → null, sin
+// aviso falso. Texto llano, sin jerga (nada de ARL/Deemix aquí).
+export type RescueSession = {
+  state: string;
+  daysLeft: number | null;
+};
+
+export const sanitizeRescueSession = (raw: unknown): RescueSession | null => {
+  if (!isRecord(raw) || typeof raw.state !== 'string') return null;
+  return {
+    state: raw.state,
+    daysLeft: typeof raw.daysLeft === 'number' ? raw.daysLeft : null,
+  };
+};
+
+export const rescueSessionNotice = (
+  session: RescueSession | null | undefined,
+): string | null => {
+  if (!session) return null;
+  if (session.state === 'expired') {
+    return 'La sesión de rescate venció y hay que renovarla en el servidor de casa. Las demás fuentes siguen trabajando.';
+  }
+  if (session.state === 'expiring') {
+    const days =
+      session.daysLeft !== null && session.daysLeft > 0
+        ? ` en unos ${session.daysLeft} día${session.daysLeft === 1 ? '' : 's'}`
+        : ' pronto';
+    return `La sesión de rescate vence${days}; hay que renovarla en el servidor de casa.`;
+  }
+  return null;
 };
 
 export const sanitizeActiveOperation = (raw: unknown): ActiveOperation | null => {
@@ -1945,6 +2007,9 @@ export const sanitizeActiveOperation = (raw: unknown): ActiveOperation | null =>
     nextAttemptAt: parseAttemptAt(raw.nextAttemptAt),
     egressId: str(raw.egressId),
     legacy: raw.legacy === true,
+    destFolder:
+      raw.destFolder === null ? null : str(raw.destFolder) ?? undefined,
+    autoplayTitle: str(raw.autoplayTitle),
   };
 };
 

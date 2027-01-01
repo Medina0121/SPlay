@@ -43,13 +43,24 @@ import {
   buildOperationBody,
   normalizeErrorCode,
   sanitizeEgresses,
+  sanitizeRescueSession,
   serverLyricsStateToLocal,
   trackFilesOf,
 } from './manifestCore';
 import { expoSharedFsOps } from './sharedLibrary';
+import {
+  sanitizeCatalogAlbum,
+  sanitizeCatalogArtist,
+  sanitizeCatalogTrack,
+  type CatalogAlbum,
+  type CatalogArtist,
+  type CatalogTrack,
+  type SearchType,
+} from './searchCore';
 import { placeSharedFile, shouldUseSharedFolder } from './sharedLibraryCore';
 import type {
   EgressHealth,
+  RescueSession,
   KnownTrackPayload,
   OperationKind,
   RepairActionType,
@@ -100,14 +111,26 @@ export const errorCodeOf = (err: unknown): string => {
 };
 
 const TIMEOUT_MS = 8000;
+// Capabilities/health y Buscar toleran redes lentas (IPv6 roto que
+// cae a IPv4 tras segundos): 20 s antes de declarar tardanza.
+const SLOW_TIMEOUT_MS = 20_000;
 
 export const ACCESS_CODE_HEADER = 'x-spo-access-code';
 const authHeaders = (accessCode?: string): Record<string, string> =>
   accessCode?.trim() ? { [ACCESS_CODE_HEADER]: accessCode.trim() } : {};
 
-const fetchJson = async (url: string, init?: RequestInit, accessCode?: string): Promise<unknown> => {
+const fetchJson = async (
+  url: string,
+  init?: RequestInit,
+  accessCode?: string,
+  timeoutMs: number = TIMEOUT_MS,
+): Promise<unknown> => {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
   try {
     const res = await fetch(url, { ...init, headers: { ...authHeaders(accessCode), ...(init?.headers as Record<string,string> | undefined) }, signal: controller.signal });
     const body = (await res.json().catch(() => null)) as {
@@ -125,6 +148,16 @@ const fetchJson = async (url: string, init?: RequestInit, accessCode?: string): 
     return body;
   } catch (err) {
     if (err instanceof SpoApiError) throw err;
+    if (timedOut) {
+      // Tardanza no es falta de conexión: código propio para que la
+      // UI nombre la causa real.
+      throw new SpoApiError(
+        'El servidor de casa tarda en responder. Se reintenta.',
+        0,
+        null,
+        'timeout',
+      );
+    }
     throw new SpoApiError(
       'No se pudo conectar con el servicio de descargas. Revisa tu conexión y el código de acceso en Ajustes.',
       0,
@@ -134,19 +167,24 @@ const fetchJson = async (url: string, init?: RequestInit, accessCode?: string): 
   }
 };
 
-export type ServerCheck = { online: boolean; status: number | null };
+export type ServerCheck = {
+  online: boolean;
+  status: number | null;
+  errorCode: string | null;
+};
 
 export const checkServerDetailed = async (
   baseUrl: string,
   accessCode?: string,
 ): Promise<ServerCheck> => {
   try {
-    await fetchJson(`${baseUrl}/api/jobs`, undefined, accessCode);
-    return { online: true, status: 200 };
+    await fetchJson(`${baseUrl}/api/jobs`, undefined, accessCode, SLOW_TIMEOUT_MS);
+    return { online: true, status: 200, errorCode: null };
   } catch (err) {
     return {
       online: false,
       status: err instanceof SpoApiError ? err.status : null,
+      errorCode: errorCodeOf(err),
     };
   }
 };
@@ -186,6 +224,94 @@ export const createJob = async (baseUrl: string, url: string, accessCode?: strin
   return body;
 };
 
+// ── Buscar: catálogo del servidor (Deezer público vía spo) ──────
+// La vista previa es una URL temporal de 30 s: se reproduce al
+// momento y nunca se guarda. Descargar crea un job de pista suelta
+// con la metadata del catálogo (sin la preview).
+export type CatalogResults = {
+  tracks: CatalogTrack[];
+  albums: CatalogAlbum[];
+  artists: CatalogArtist[];
+};
+
+const parseCatalogResults = (body: unknown): CatalogResults => {
+  const results =
+    body && typeof body === 'object' && Array.isArray((body as { results?: unknown }).results)
+      ? ((body as { results: unknown[] }).results)
+      : [];
+  return {
+    tracks: results.map(sanitizeCatalogTrack).filter((r): r is CatalogTrack => r !== null),
+    albums: results.map(sanitizeCatalogAlbum).filter((r): r is CatalogAlbum => r !== null),
+    artists: results.map(sanitizeCatalogArtist).filter((r): r is CatalogArtist => r !== null),
+  };
+};
+
+export const searchCatalog = async (
+  baseUrl: string,
+  q: string,
+  type: SearchType,
+  accessCode?: string,
+): Promise<CatalogResults> =>
+  parseCatalogResults(
+    await fetchJson(
+      `${baseUrl}/api/search?q=${encodeURIComponent(q)}&type=${type}`,
+      undefined,
+      accessCode, SLOW_TIMEOUT_MS,
+    ),
+  );
+
+// «Lo más escuchado» para Buscar sin buscar: chart del catálogo
+// vía spo (cacheado en el servidor).
+export const getChartTracks = async (
+  baseUrl: string,
+  accessCode?: string,
+): Promise<CatalogTrack[]> =>
+  parseCatalogResults(
+    await fetchJson(`${baseUrl}/api/search/chart`, undefined, accessCode, SLOW_TIMEOUT_MS),
+  ).tracks;
+
+export const getAlbumTracks = async (
+  baseUrl: string,
+  albumId: number,
+  accessCode?: string,
+): Promise<CatalogTrack[]> =>
+  parseCatalogResults(
+    await fetchJson(`${baseUrl}/api/search/album/${albumId}`, undefined, accessCode, SLOW_TIMEOUT_MS),
+  ).tracks;
+
+export const getArtistTop = async (
+  baseUrl: string,
+  artistId: number,
+  accessCode?: string,
+): Promise<CatalogTrack[]> =>
+  parseCatalogResults(
+    await fetchJson(`${baseUrl}/api/search/artist/${artistId}/top`, undefined, accessCode, SLOW_TIMEOUT_MS),
+  ).tracks;
+
+export const createSearchJob = async (
+  baseUrl: string,
+  track: CatalogTrack,
+  clientOperationId: string,
+  accessCode?: string,
+): Promise<CreatedJob> =>
+  (await fetchJson(`${baseUrl}/api/jobs`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      searchTrack: {
+        deezerId: track.deezerId,
+        title: track.title,
+        version: track.version,
+        artist: track.artist,
+        album: track.album,
+        durationSec: track.durationSec,
+        isrc: track.isrc,
+        coverUrl: track.coverUrl,
+        clientOperationId,
+      },
+    }),
+  }, accessCode)) as CreatedJob;
+
 export const getJob = async (baseUrl: string, id: string, accessCode?: string): Promise<JobDetail> =>
   (await fetchJson(`${baseUrl}/api/jobs/${id}`, undefined, accessCode)) as JobDetail;
 
@@ -210,6 +336,9 @@ export type Capabilities = {
   // servidor viejo sin youtube.egresses: se conserva la espera
   // local clásica. Arreglo = el servidor encola y espera solo.
   youtubeEgresses: EgressHealth[] | null;
+  // Vencimiento estimado de la sesión de rescate (servidor nuevo);
+  // null = servidor viejo o sin dato: sin aviso.
+  rescueSession: RescueSession | null;
 };
 
 export const getCapabilities = async (
@@ -221,7 +350,7 @@ export const getCapabilities = async (
     const body = (await fetchJson(
       `${baseUrl}/api/capabilities`,
       undefined,
-      accessCode,
+      accessCode, SLOW_TIMEOUT_MS,
     )) as Record<string, unknown> | null;
     if (!body || typeof body !== 'object') return null;
     const ops = Array.isArray(body.operations)
@@ -246,6 +375,10 @@ export const getCapabilities = async (
       youtube.botCheck && typeof youtube.botCheck === 'object'
         ? (youtube.botCheck as Record<string, unknown>)
         : null;
+    const deezer =
+      body.deezer && typeof body.deezer === 'object'
+        ? (body.deezer as Record<string, unknown>)
+        : {};
     return {
       apiVersion: typeof body.apiVersion === 'number' ? body.apiVersion : 1,
       operations: ops.length > 0 ? ops : ['download'],
@@ -271,6 +404,7 @@ export const getCapabilities = async (
       youtubeBotCheckRetryAt:
         botCheck && typeof botCheck.retryAt === 'string' ? botCheck.retryAt : null,
       youtubeEgresses: sanitizeEgresses(youtube.egresses ?? body.egresses),
+      rescueSession: sanitizeRescueSession(deezer.session),
     };
   } catch (err) {
     // 404 = servidor viejo sin v2. Otro error (401/red) se propaga
