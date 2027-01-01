@@ -14,6 +14,7 @@ import {
   StyleSheet,
   Text,
   View,
+  useWindowDimensions,
   type GestureResponderHandlers,
 } from 'react-native';
 import { LinearGradient } from 'expo-linear-gradient';
@@ -23,7 +24,8 @@ import type { LyricLine, Track } from '../types';
 import { useApp, useBackHandler, useProgress } from '../state/AppProvider';
 import { useLyrics, usePlainLyrics } from '../state/useLyrics';
 import { activeLineIndex } from '../services/lrc';
-import { getCoverPalette } from '../services/palette';
+import { getCoverPalette, peekCoverPalette } from '../services/palette';
+import { hexWithAlpha } from '../services/paletteCore';
 import { shareLyricLine } from '../services/share';
 import { QueuePanel } from '../components/QueuePanel';
 import { LyricsSyncControl } from '../components/LyricsSync';
@@ -104,12 +106,12 @@ const LivingBackgroundInner = memo(({
       />
       <Animated.View
         style={[
-          styles.glow,
+          StyleSheet.absoluteFill,
           { opacity: fade, transform: [{ translateX }, { translateY }, { scale }] },
         ]}
       >
         <LinearGradient
-          colors={[palette[0], 'transparent']}
+          colors={[hexWithAlpha(palette[0], 0.55), 'transparent']}
           start={{ x: 0.15, y: 0 }}
           end={{ x: 0.9, y: 0.85 }}
           style={StyleSheet.absoluteFill}
@@ -130,11 +132,14 @@ LivingBackgroundInner.displayName = 'LivingBackgroundInner';
 // re-renderiza si cambia la paleta o play/pausa.
 const LivingBackground = memo(({
   palette,
+  settled,
 }: {
   palette: readonly [string, string, string];
+  settled: boolean;
 }): React.JSX.Element => {
   const { playing } = useProgress();
-  return <LivingBackgroundInner palette={palette} playing={playing} />;
+  // Base opaca desde el primer frame; la deriva espera a settled.
+  return <LivingBackgroundInner palette={palette} playing={playing && settled} />;
 });
 LivingBackground.displayName = 'LivingBackground';
 
@@ -299,6 +304,8 @@ export const PlayerScreen = ({
   settled?: boolean;
 }): React.JSX.Element => {
   const app = useApp();
+  const { height: windowHeight } = useWindowDimensions();
+  const coverSize = isTV ? 320 : Math.max(196, Math.min(264, Math.round(windowHeight * 0.31)));
   const [lyricsFor, setLyricsFor] = useState<string | null>(null);
   const [queueOpen, setQueueOpen] = useState(false);
   const [sleepOpen, setSleepOpen] = useState(false);
@@ -347,7 +354,8 @@ export const PlayerScreen = ({
 
   useEffect(() => {
     let alive = true;
-    if (current && settled) {
+    const peeked = current ? peekCoverPalette(current.id) : null;
+    if (current && settled && !peeked) {
       getCoverPalette(current).then((found) => {
         if (alive) setPalette(found.colors);
       }).catch(() => undefined);
@@ -408,10 +416,11 @@ export const PlayerScreen = ({
             ? `Ajuste manual (${offset > 0 ? '+' : offset < 0 ? '−' : ''}${Math.abs(offset).toFixed(1)} s)`
             : 'Sincronía automática: pendiente de revisión';
   const favorite = app.isFavorite(current.id);
+  const shownPalette = peekCoverPalette(current.id)?.colors ?? palette;
 
   return (
     <View style={styles.root}>
-      {settled ? <LivingBackground palette={palette} /> : null}
+      <LivingBackground palette={shownPalette} settled={settled} />
       <ScrollView
         contentContainerStyle={styles.scroll}
         showsVerticalScrollIndicator={false}
@@ -430,6 +439,13 @@ export const PlayerScreen = ({
           </FocusPressable>
         </View>
 
+        {!showLyrics ? (
+          <View style={styles.coverBox}>
+            <Cover track={current} size={coverSize} />
+          </View>
+        ) : null}
+        </View>
+
         {showLyrics ? (
           <ExpandedLyrics
             lines={lines}
@@ -442,12 +458,7 @@ export const PlayerScreen = ({
             onToggleSync={toggleSync}
             onCollapse={collapseLyrics}
           />
-        ) : (
-          <View style={styles.coverBox}>
-            <Cover track={current} size={isTV ? 320 : 252} />
-          </View>
-        )}
-        </View>
+        ) : null}
 
         <Text style={styles.title} numberOfLines={2}>
           {current.title}
@@ -464,7 +475,7 @@ export const PlayerScreen = ({
           />
         ) : null}
 
-        <SeekBar key={current.id} onSeek={seekTo} tvFocusable />
+        <SeekBar key={current.id} onSeek={seekTo} tvFocusable fallbackDuration={current.preview ? 30 : undefined} />
 
         <View style={styles.controls}>
           <FocusPressable
@@ -553,17 +564,8 @@ export const PlayerScreen = ({
 };
 
 const styles = StyleSheet.create({
-  root: { flex: 1, backgroundColor: colors.bg },
-  glow: {
-    position: 'absolute',
-    left: -80,
-    right: -80,
-    top: -120,
-    height: 560,
-    borderRadius: 320,
-    overflow: 'hidden',
-  },
-  scroll: { paddingHorizontal: 22, paddingTop: isTV ? 30 : 16, paddingBottom: 28 },
+  root: { flex: 1, backgroundColor: colors.bg, overflow: 'hidden' },
+  scroll: { paddingHorizontal: 22, paddingTop: isTV ? 30 : 14, paddingBottom: 40 },
   empty: { color: colors.muted, textAlign: 'center', marginTop: 80, fontSize: sizes.bodyFont },
   closeBtn: {
     alignSelf: 'center',
@@ -578,7 +580,7 @@ const styles = StyleSheet.create({
   closeText: { color: colors.cyan, fontWeight: '700' },
   topRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
   collection: { color: colors.muted, fontSize: sizes.smallFont, fontWeight: '700', flex: 1, textAlign: 'center' },
-  coverBox: { alignItems: 'center', paddingVertical: isTV ? 30 : 20 },
+  coverBox: { alignItems: 'center', paddingVertical: isTV ? 30 : 14 },
   lyricsBox: { height: isTV ? 448 : 368, marginVertical: 10 },
   plainLyricsBox: {
     borderLeftColor: colors.accent,

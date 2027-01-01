@@ -108,27 +108,38 @@ const normalizeName = (value: string): string =>
 
 // ¿Ya está en la biblioteca? Título+artista normalizados; el primer
 // artista basta (la biblioteca guarda "A, B" y el catálogo "A").
+// Índice precalculado una vez por biblioteca: buscar fila por fila
+// normalizando cientos de títulos en cada render hacía lento el
+// toque en Buscar.
+export type LibraryIndex = Map<string, Track>;
+
+export const libraryIndexOf = (collections: Collection[]): LibraryIndex => {
+  const index: LibraryIndex = new Map();
+  for (const collection of collections) {
+    for (const local of collection.tracks) {
+      const key = `${normalizeName(local.title)}|${normalizeName(local.artist.split(',')[0])}`;
+      if (!index.has(key)) index.set(key, local);
+    }
+  }
+  return index;
+};
+
+export const findInLibraryIndex = (
+  track: CatalogTrack,
+  index: LibraryIndex,
+): Track | null => {
+  const artist = normalizeName(track.artist.split(',')[0]);
+  return (
+    index.get(`${normalizeName(catalogTitleOf(track))}|${artist}`) ??
+    index.get(`${normalizeName(track.title)}|${artist}`) ??
+    null
+  );
+};
+
 export const findInLibrary = (
   track: CatalogTrack,
   collections: Collection[],
-): Track | null => {
-  const title = normalizeName(catalogTitleOf(track));
-  const titleShort = normalizeName(track.title);
-  const artist = normalizeName(track.artist.split(',')[0]);
-  for (const collection of collections) {
-    for (const local of collection.tracks) {
-      const localTitle = normalizeName(local.title);
-      const localArtist = normalizeName(local.artist.split(',')[0]);
-      if (
-        (localTitle === title || localTitle === titleShort) &&
-        localArtist === artist
-      ) {
-        return local;
-      }
-    }
-  }
-  return null;
-};
+): Track | null => findInLibraryIndex(track, libraryIndexOf(collections));
 
 // Vista previa en el reproductor existente: pista sintética con la
 // URL temporal de 30 s. preview=true para no contar estadísticas ni

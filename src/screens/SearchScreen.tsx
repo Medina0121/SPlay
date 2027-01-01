@@ -21,12 +21,13 @@ import { colors, isTV, sizes, spacing } from '../theme';
 import { useApp } from '../state/AppProvider';
 import { useOperations } from '../state/OperationsProvider';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { accentFill, FadeIn, FocusPressable } from '../components/ui';
-import { getCoverPalette } from '../services/palette';
+import { accentFill, FocusPressable } from '../components/ui';
+import { getCoverPalette, peekCoverPalette } from '../services/palette';
 import { hexWithAlpha } from '../services/paletteCore';
 import {
   catalogTitleOf,
-  findInLibrary,
+  findInLibraryIndex,
+  libraryIndexOf,
   formatDuration,
   previewTrackOf,
   pushRecentSearch,
@@ -93,6 +94,108 @@ const CoverImage = memo(
 );
 CoverImage.displayName = 'CoverImage';
 
+
+// Fila de canción memoizada: al expandir una, las demás no se
+// re-renderizan. Sin FadeIn por fila: el escalonado hacía que
+// botones y colores llegaran tarde al tocar.
+const TrackRow = memo(({
+  track,
+  index,
+  idle,
+  expanded,
+  previewing,
+  downloading,
+  inLibrary,
+  tintColor,
+  onToggle,
+  onLayoutRow,
+  children,
+}: {
+  track: CatalogTrack;
+  index: number;
+  idle: boolean;
+  expanded: boolean;
+  previewing: boolean;
+  downloading: boolean;
+  inLibrary: boolean;
+  tintColor: string | null;
+  onToggle: (track: CatalogTrack, index: number) => void;
+  onLayoutRow: (index: number, y: number, height: number) => void;
+  children: React.ReactNode;
+}): React.JSX.Element => {
+  const stateLabel = inLibrary
+    ? 'Ya en tu biblioteca'
+    : downloading
+      ? 'Descargando…'
+      : previewing
+        ? 'Vista previa sonando'
+        : null;
+  const duration = formatDuration(track.durationSec);
+  return (
+    <View
+      onLayout={(e: LayoutChangeEvent) =>
+        onLayoutRow(index, e.nativeEvent.layout.y, e.nativeEvent.layout.height)
+      }
+      style={
+        expanded || previewing
+          ? [styles.rowWrap, { backgroundColor: tintColor ?? colors.surfaceHigh }]
+          : undefined
+      }
+    >
+      <FocusPressable
+        style={styles.row}
+        onPress={() => onToggle(track, index)}
+        onPressIn={() => {
+          // La paleta empieza a calcularse al apoyar el dedo,
+          // no después de soltar: el tinte llega con la expansión.
+          const synthetic = previewTrackOf({ ...track, previewUrl: track.previewUrl ?? 'x' });
+          if (synthetic && !peekCoverPalette(synthetic.id)) {
+            getCoverPalette(synthetic).catch(() => undefined);
+          }
+        }}
+        accessibilityLabel={`${catalogTitleOf(track)}, ${track.artist}${stateLabel ? `. ${stateLabel}` : ''}`}
+        accessibilityState={{ expanded }}
+      >
+        {idle ? (
+          <Text style={[styles.rank, index < 3 ? styles.rankTop : null]}>{index + 1}</Text>
+        ) : null}
+        <CoverImage uri={track.coverUrl} size={isTV ? 80 : 64} />
+        <View style={styles.rowMeta}>
+          <Text style={styles.rowTitle} numberOfLines={1}>
+            {catalogTitleOf(track)}
+          </Text>
+          <Text style={styles.rowArtist} numberOfLines={1}>
+            {track.artist}
+          </Text>
+          <Text style={styles.rowSub} numberOfLines={1}>
+            {[track.album, duration].filter(Boolean).join(' · ')}
+          </Text>
+          {stateLabel ? (
+            <Text style={inLibrary ? styles.inLibrary : styles.stateAccent}>{stateLabel}</Text>
+          ) : null}
+        </View>
+        <Ionicons
+          name={
+            inLibrary
+              ? 'checkmark-circle'
+              : downloading
+                ? 'hourglass-outline'
+                : previewing
+                  ? 'volume-high'
+                  : track.previewUrl
+                    ? 'play-circle-outline'
+                    : 'download-outline'
+          }
+          size={24}
+          color={inLibrary ? colors.ok : previewing ? colors.accent : colors.muted}
+        />
+      </FocusPressable>
+      {children}
+    </View>
+  );
+});
+TrackRow.displayName = 'TrackRow';
+
 export const SearchScreen = (): React.JSX.Element => {
   const app = useApp();
   const ops = useOperations();
@@ -115,6 +218,7 @@ export const SearchScreen = (): React.JSX.Element => {
   const viewportH = useRef(0);
   const rowLayout = useRef(new Map<number, { y: number; height: number }>());
 
+  const libraryIndex = useMemo(() => libraryIndexOf(app.collections), [app.collections]);
   const folders = useMemo(() => {
     const seen = new Set<string>();
     const out: string[] = [];
@@ -259,6 +363,7 @@ export const SearchScreen = (): React.JSX.Element => {
     const tintId = tintTrack.deezerId;
     const synthetic = previewTrackOf({ ...tintTrack, previewUrl: tintTrack.previewUrl ?? 'x' });
     if (!synthetic) return;
+    if (peekCoverPalette(synthetic.id)) return;
     getCoverPalette(synthetic)
       .then((found) => {
         if (alive) setTintFor({ id: tintId, color: hexWithAlpha(found.colors[0], 0.32) });
@@ -270,21 +375,25 @@ export const SearchScreen = (): React.JSX.Element => {
   }, [tintTrack]);
 
   const animateLayout = useCallback((): void => {
+    // Corta y solo de layout: los botones existen desde el
+    // primer frame, no aparecen desvanecidos después.
     LayoutAnimation.configureNext({
-      duration: 240,
-      create: { type: 'easeInEaseOut', property: 'opacity' },
+      duration: 180,
       update: { type: 'easeInEaseOut' },
-      delete: { type: 'easeInEaseOut', property: 'opacity' },
     });
   }, []);
 
   // Tocar una fila la expande en su lugar; tocar la misma la
   // cierra. Si la expansión queda bajo el mini-reproductor, la
   // lista se acomoda lo justo, sin mandar a nadie arriba.
+  const selectedRef = useRef<CatalogTrack | null>(null);
+  useEffect(() => {
+    selectedRef.current = selected;
+  }, [selected]);
   const toggleTrack = useCallback(
     (track: CatalogTrack, index: number): void => {
       animateLayout();
-      const opening = selected?.deezerId !== track.deezerId;
+      const opening = selectedRef.current?.deezerId !== track.deezerId;
       setSelected(opening ? track : null);
       setChoosingDest(false);
       if (opening) {
@@ -300,11 +409,15 @@ export const SearchScreen = (): React.JSX.Element => {
               viewPosition: 0.32,
             });
           }
-        }, 260);
+        }, 200);
       }
     },
-    [animateLayout, selected],
+    [animateLayout],
   );
+
+  const onLayoutRow = useCallback((index: number, y: number, height: number): void => {
+    rowLayout.current.set(index, { y, height });
+  }, []);
 
   const downloadTo = useCallback(
     async (destFolder: string | null): Promise<void> => {
@@ -318,9 +431,7 @@ export const SearchScreen = (): React.JSX.Element => {
     [ops, selected],
   );
 
-  const selectedLocal = selected
-    ? findInLibrary(selected, app.collections)
-    : null;
+  const selectedLocal = selected ? findInLibraryIndex(selected, libraryIndex) : null;
   const idle = !searched && !context;
   const shownRows: Row[] = idle
     ? chart.map((track) => ({ kind: 'track' as const, track }))
@@ -342,7 +453,6 @@ export const SearchScreen = (): React.JSX.Element => {
   const renderExpansion = useCallback((): React.JSX.Element | null => {
     if (!selected) return null;
     return (
-      <FadeIn>
                 <View style={styles.panel}>
                   {!choosingDest ? (
                     <View style={styles.actions}>
@@ -449,7 +559,6 @@ export const SearchScreen = (): React.JSX.Element => {
                     </Text>
                   ) : null}
                 </View>
-                </FadeIn>
     );
   }, [animateLayout, app, choosingDest, downloadTo, folders, newFolder, ops.active, selected, selectedLocal]);
 
@@ -501,87 +610,36 @@ export const SearchScreen = (): React.JSX.Element => {
         );
       }
       const track = item.track;
-      const local = findInLibrary(track, app.collections);
-      const duration = formatDuration(track.durationSec);
-      const downloading =
-        ops.active?.url === `https://www.deezer.com/track/${track.deezerId}`;
-      const previewing = currentId === `preview:${track.deezerId}`;
-      const stateLabel = local
-        ? 'Ya en tu biblioteca'
-        : downloading
-          ? 'Descargando…'
-          : previewing
-            ? 'Vista previa sonando'
-            : null;
       const expanded = selected?.deezerId === track.deezerId;
+      const peekedTint = peekCoverPalette(`preview:${track.deezerId}`);
       return (
-        <FadeIn index={index}>
-        <View
-          onLayout={(e: LayoutChangeEvent) => {
-            rowLayout.current.set(index, {
-              y: e.nativeEvent.layout.y,
-              height: e.nativeEvent.layout.height,
-            });
-          }}
-          style={
-            expanded || previewing
-              ? [styles.rowWrap, tintFor?.id === track.deezerId ? { backgroundColor: tintFor.color } : styles.rowPlaying]
-              : undefined
+        <TrackRow
+          track={track}
+          index={index}
+          idle={idle}
+          expanded={expanded}
+          previewing={currentId === `preview:${track.deezerId}`}
+          downloading={ops.active?.url === `https://www.deezer.com/track/${track.deezerId}`}
+          inLibrary={findInLibraryIndex(track, libraryIndex) !== null}
+          tintColor={
+            peekedTint
+              ? hexWithAlpha(peekedTint.colors[0], 0.32)
+              : tintFor?.id === track.deezerId
+                ? tintFor.color
+                : null
           }
+          onToggle={toggleTrack}
+          onLayoutRow={onLayoutRow}
         >
-          <FocusPressable
-            style={styles.row}
-            onPress={() => toggleTrack(track, index)}
-            accessibilityLabel={`${catalogTitleOf(track)}, ${track.artist}${stateLabel ? `. ${stateLabel}` : ''}`}
-            accessibilityState={{ expanded }}
-          >
-            {idle ? (
-              <Text style={[styles.rank, index < 3 ? styles.rankTop : null]}>
-                {index + 1}
-              </Text>
-            ) : null}
-            <CoverImage uri={track.coverUrl} size={isTV ? 80 : 64} />
-            <View style={styles.rowMeta}>
-              <Text style={styles.rowTitle} numberOfLines={1}>
-                {catalogTitleOf(track)}
-              </Text>
-              <Text style={styles.rowArtist} numberOfLines={1}>
-                {track.artist}
-              </Text>
-              <Text style={styles.rowSub} numberOfLines={1}>
-                {[track.album, duration].filter(Boolean).join(' · ')}
-              </Text>
-              {stateLabel ? (
-                <Text style={local ? styles.inLibrary : styles.stateAccent}>
-                  {stateLabel}
-                </Text>
-              ) : null}
-            </View>
-            <Ionicons
-              name={
-                local
-                  ? 'checkmark-circle'
-                  : downloading
-                    ? 'hourglass-outline'
-                    : previewing
-                      ? 'volume-high'
-                      : track.previewUrl
-                        ? 'play-circle-outline'
-                        : 'download-outline'
-              }
-              size={24}
-              color={local ? colors.ok : previewing ? colors.accent : colors.muted}
-            />
-          </FocusPressable>
           {expanded ? renderExpansion() : null}
-        </View>
-        </FadeIn>
+        </TrackRow>
       );
     },
     [
-      app.collections,
       currentId,
       idle,
+      libraryIndex,
+      onLayoutRow,
       openAlbum,
       openArtist,
       ops.active?.url,
@@ -612,6 +670,9 @@ export const SearchScreen = (): React.JSX.Element => {
             : `r${item.artist.deezerId}`
       }
       renderItem={renderRow}
+      initialNumToRender={12}
+      maxToRenderPerBatch={8}
+      windowSize={7}
       contentContainerStyle={styles.list}
       ListHeaderComponent={
         <View style={styles.header}>

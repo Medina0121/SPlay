@@ -8,7 +8,7 @@
 // se escucha una sola vez consultando la pila de interceptores
 // de src/state/backHandler.ts.
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
   Animated,
@@ -17,6 +17,7 @@ import {
   StyleSheet,
   Text,
   View,
+  useWindowDimensions,
   type GestureResponderHandlers,
 } from 'react-native';
 import { dragOffsetOf, shouldDismissDrag } from './src/services/overlayCore';
@@ -48,12 +49,12 @@ const TABS: { key: TabKey; label: string; icon: IconName }[] = [
   { key: 'ajustes', label: 'Ajustes', icon: 'settings-outline' },
 ];
 
-// Reproductor/karaoke entran con resorte, sin rebote gelatinoso
-// y sin escalar la pantalla completa. El reproductor además se
-// minimiza arrastrando hacia abajo desde su zona superior: sigue
-// el dedo y cierra o regresa según distancia y velocidad. Lo
-// pesado de adentro espera a `settled` para no montar gradientes
-// y letra mientras la entrada todavía se mueve.
+// Reproductor/karaoke entran como hoja sólida que se desliza:
+// fondo opaco siempre, sin desvanecer la pantalla completa (eso
+// dejaba ver la lista a través, como burbuja translúcida). Un
+// solo valor de desplazamiento para entrada, arrastre y cierre:
+// el gesto continúa donde va, sin saltos de velocidad. Lo pesado
+// de adentro espera a `settled`.
 const AnimatedOverlay = ({
   closing,
   onClosed,
@@ -65,12 +66,13 @@ const AnimatedOverlay = ({
   onDismissRequest?: () => void;
   children: (dragHandlers: GestureResponderHandlers, settled: boolean) => React.ReactNode;
 }): React.JSX.Element => {
-  const [anim] = useState(() => new Animated.Value(0));
-  const [drag] = useState(() => new Animated.Value(0));
+  const { height } = useWindowDimensions();
+  const [offset] = useState(() => new Animated.Value(height));
   const [settled, setSettled] = useState(false);
+
   useEffect(() => {
-    const spring = Animated.spring(anim, {
-      toValue: 1,
+    const spring = Animated.spring(offset, {
+      toValue: 0,
       stiffness: 190,
       damping: 27,
       mass: 0.9,
@@ -80,11 +82,12 @@ const AnimatedOverlay = ({
       if (finished) setSettled(true);
     });
     return () => spring.stop();
-  }, [anim]);
+  }, [offset]);
+
   useEffect(() => {
     if (!closing) return;
-    const spring = Animated.spring(anim, {
-      toValue: 0,
+    const spring = Animated.spring(offset, {
+      toValue: height,
       stiffness: 210,
       damping: 30,
       mass: 0.9,
@@ -94,21 +97,25 @@ const AnimatedOverlay = ({
       if (finished) onClosed();
     });
     return () => spring.stop();
-  }, [anim, closing, onClosed]);
-  const [panResponder] = useState(() =>
-    PanResponder.create({
+  }, [closing, height, offset, onClosed]);
+
+  const panResponder = useMemo(
+    () =>
+      PanResponder.create({
       // Solo reclama el gesto si baja claro y vertical: el scroll
       // de la letra y los botones siguen siendo suyos.
       onMoveShouldSetPanResponderCapture: (_e, gesture) =>
         gesture.dy > 14 && Math.abs(gesture.dy) > Math.abs(gesture.dx) * 1.4,
       onPanResponderMove: (_e, gesture) => {
-        drag.setValue(dragOffsetOf(gesture.dy));
+        offset.setValue(dragOffsetOf(gesture.dy));
       },
       onPanResponderRelease: (_e, gesture) => {
         if (shouldDismissDrag(gesture.dy, gesture.vy)) {
+          // La hoja sigue bajando desde donde la dejó el dedo;
+          // el cierre de App dispara la misma primavera.
           onDismissRequest?.();
         } else {
-          Animated.spring(drag, {
+          Animated.spring(offset, {
             toValue: 0,
             stiffness: 220,
             damping: 26,
@@ -117,22 +124,19 @@ const AnimatedOverlay = ({
         }
       },
       onPanResponderTerminate: () => {
-        Animated.spring(drag, {
+        Animated.spring(offset, {
           toValue: 0,
           stiffness: 220,
           damping: 26,
           useNativeDriver: true,
         }).start();
       },
-    }),
-  );
-  const translateY = Animated.add(
-    anim.interpolate({ inputRange: [0, 1], outputRange: [420, 0] }),
-    drag,
+      }),
+    [offset, onDismissRequest],
   );
   return (
     <Animated.View
-      style={[styles.overlay, { opacity: anim, transform: [{ translateY }] }]}
+      style={[styles.overlay, { transform: [{ translateY: offset }] }]}
       pointerEvents={closing ? 'none' : 'auto'}
     >
       {children(panResponder.panHandlers, settled && !closing)}
@@ -379,7 +383,26 @@ const styles = StyleSheet.create({
   hidden: { display: 'none' },
   // En flujo normal (shell oculto con display:none): respeta el
   // área segura igual que antes de ser overlay.
-  overlay: { position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, backgroundColor: colors.bg },
+  // Hoja sólida: opaca, esquinas superiores redondeadas y borde
+  // propio; nada se transparenta salvo las esquinas al deslizar.
+  overlay: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+    backgroundColor: colors.bg,
+    borderTopLeftRadius: 24,
+    borderTopRightRadius: 24,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.border,
+    overflow: 'hidden',
+    elevation: 24,
+    shadowColor: '#000000',
+    shadowOpacity: 0.55,
+    shadowRadius: 24,
+    shadowOffset: { width: 0, height: -8 },
+  },
   loading: { flex: 1, alignItems: 'center', justifyContent: 'center', gap: 16 },
   loadingText: { color: colors.muted, fontSize: sizes.bodyFont },
   tvRow: { flex: 1, flexDirection: 'row' },

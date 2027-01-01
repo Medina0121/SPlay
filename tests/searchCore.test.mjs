@@ -5,6 +5,8 @@ import {
   sanitizeRecentSearches,
   SEARCH_SUGGESTIONS,
   findInLibrary,
+  findInLibraryIndex,
+  libraryIndexOf,
   formatDuration,
   previewTrackOf,
   sanitizeCatalogTrack,
@@ -33,6 +35,9 @@ describe('searchCore', () => {
     const collections = [{ name: 'Banda', folder: 'Banda', playlistLocalId: null, tracks: [local] }];
     assert.equal(findInLibrary(track, collections)?.id, 'x');
     assert.equal(findInLibrary({ ...track, title: 'Otra' }, collections), null);
+    const index = libraryIndexOf(collections);
+    assert.equal(findInLibraryIndex(track, index)?.id, 'x');
+    assert.equal(findInLibraryIndex({ ...track, artist: 'Otro' }, index), null);
   });
   it('vista previa sintética sin contar como biblioteca', () => {
     const preview = previewTrackOf(track);

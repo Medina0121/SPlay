@@ -10,7 +10,7 @@ import { useApp, useProgress } from '../state/AppProvider';
 import { Cover, FocusPressable, PlayerErrorBanner } from './ui';
 import { SeekBar } from './SeekBar';
 import { CastButton } from './CastSheet';
-import { getCoverPalette } from '../services/palette';
+import { getCoverPalette, peekCoverPalette } from '../services/palette';
 import { hexWithAlpha } from '../services/paletteCore';
 
 const PlayPauseButton = memo(({
@@ -57,6 +57,7 @@ export const MiniPlayer = ({
     let alive = true;
     if (!current) return;
     const id = current.id;
+    if (peekCoverPalette(id)) return;
     getCoverPalette(current)
       .then((found) => {
         if (alive) setTintFor({ id, color: found.colors[0] });
@@ -67,7 +68,7 @@ export const MiniPlayer = ({
     };
   }, [current]);
   if (!current) return null;
-  const tint = tintFor?.id === current.id ? tintFor.color : null;
+  const tint = peekCoverPalette(current.id)?.colors[0] ?? (tintFor?.id === current.id ? tintFor.color : null);
   const favorite = app.isFavorite(current.id);
 
   return (
@@ -130,7 +131,7 @@ export const MiniPlayer = ({
         </View>
         {/* key por pista: al cambiar de canción se descarta
             cualquier vista previa de seek de la anterior. */}
-        <SeekBar key={current.id} onSeek={app.seekTo} />
+        <SeekBar key={current.id} onSeek={app.seekTo} fallbackDuration={current.preview ? 30 : undefined} />
       </View>
     </View>
   );
