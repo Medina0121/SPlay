@@ -1,103 +1,156 @@
 # S!Play
 
-App nativa de música de [spo](https://github.com/Medina0121/spo): tu biblioteca
-local con letra sincronizada, descargas desde Spotify vía spo-server y karaoke
-sing-along. React Native + Expo SDK 58 + react-native-tvos, para celular y TV.
-Todo gratis, todo local, sin cuentas.
+App nativa de música construida sobre [spo](https://github.com/Medina0121/spo),
+el motor que descarga la pista correcta con metadatos y letra sincronizada
+(`.lrc`). S!Play es la cara de ese motor en el celular: biblioteca local,
+buscar y descargar canciones, karaoke con la letra en pantalla y playlists
+que se cuidan solas. React Native + Expo SDK 58.
+
+El foco es el celular, que es donde se usa. La TV queda para después y con
+un papel concreto: recibir las letras para cantar, no ser otro reproductor
+completo. Todo gratis y sin cuentas premium: la música vive en el teléfono
+y las descargas corren en el servidor de casa.
+
+## Estado
+
+- APK v1.1.0 publicado (celular y TV, firmado, con actualización dentro de
+  la app).
+- La v1.2.0 está en código en `main` y probada en celular con Expo Go:
+  playlists vinculadas, Buscar, diseño actual. Falta publicar el APK.
+- Pendiente la prueba con una segunda usuaria real: instalar el APK, pegar
+  la invitación de emparejamiento y usarla sin tocar nada técnico. Esa
+  prueba decide si la app se entiende sola.
 
 ## Cómo funciona
 
-- **Música**: lee la carpeta que ya usa spo en Termux
-  (`~/storage/music/Spotify/<Playlist>/`, .opus + .lrc) con el selector de
-  carpeta de Android (SAF). No copia ni duplica tu música. Título y artista
-  salen del nombre de archivo; la portada real se extrae de la imagen
-  embebida que spo incrusta en el audio, con caché local.
-- **Descargas**: pega un link de playlist o canción de Spotify. El job corre
-  en spo-server (Termux, `pnpm start:web`, puerto 3000) con progreso en vivo;
-  al terminar, los archivos se importan a la carpeta de descargas de la app y
-  aparecen en la biblioteca. Máximo 10 jobs por hora.
-- **Karaoke**: letra enorme sincronizada con el .lrc, barrido magenta por
-  línea y modo fiesta (portada, siguiente canción y letra gigante; en TV
-  entra solo). Sin separación de voz (eso iría en el servidor, fase posterior).
-- **Cola editable**: ver siguientes, subir/bajar, quitar, saltar, agregar a
-  la cola o reproducir a continuación desde la biblioteca.
-- **Favoritos**: corazón en filas, mini-reproductor y reproductor, con
-  colección automática en el inicio.
-- **Temporizador de sueño**: pausa en 5-60 minutos o al terminar la canción,
-  con cuenta regresiva visible.
-- **Compartir letra**: la línea actual como texto desde karaoke o la letra
-  expandida (mantén presionada cualquier línea para compartir esa).
+La barra inferior tiene cinco pestañas: Inicio, Buscar, Actividad, Karaoke
+y Ajustes.
+
+- **Inicio**: la biblioteca local. La app lee la carpeta de música del
+  teléfono con el selector de Android (SAF) y no copia ni duplica nada:
+  título y artista salen del nombre de archivo y la portada real se extrae
+  de la imagen embebida en el audio, con caché local. Al abrir pinta al
+  instante la última biblioteca conocida y refresca el escaneo detrás, sin
+  quedarse en cero. Hay seguir escuchando, favoritos, más escuchadas por
+  conteo real de reproducciones, recientes y las playlists como mosaicos
+  de portadas.
+- **Buscar**: catálogo de Deezer a través del servidor spo. Al entrar no
+  abre vacío: muestra «Lo más escuchado» (chart global), búsquedas
+  recientes y sugerencias por género. Se puede buscar por canción, álbum o
+  artista. Tocar una canción expande sus acciones debajo de la misma fila,
+  sin perder el lugar en la lista: vista previa de 30 segundos en el
+  reproductor de la app y descarga eligiendo destino (una playlist, una
+  carpeta nueva o Descargas). Si la canción ya está en la biblioteca lo
+  dice y ofrece reproducirla en vez de bajarla otra vez. No hay streaming
+  completo: la vista previa es la pública de 30 s y la canción completa se
+  escucha ya descargada, con su letra sincronizada.
+- **Actividad**: descargar desde un link de Spotify (playlist, álbum o
+  canción) pegándolo tal cual. El trabajo corre en el servidor de casa con
+  progreso en vivo por pista; al terminar, audio y `.lrc` se importan al
+  teléfono y aparecen en la biblioteca. La operación activa se guarda: si
+  la app se cierra a mitad, al reabrir sigue donde iba. El historial dice
+  qué pasó con cada operación en lenguaje claro, incluido el motivo real
+  cuando algo falla.
+- **Playlists vinculadas y Cuidado**: pegar el link de una playlist la
+  guarda vinculada a su origen, con un índice local (manifiesto) que sabe
+  qué canción corresponde a qué archivo. El detalle tiene pestañas de
+  Canciones y Cuidado. Cuidado lista lo que falta, letras ausentes o sin
+  sincronizar, versión incorrecta, calidad baja, duplicados y canciones
+  quitadas del origen (esas se conservan, nunca se borran solas). Reparar
+  descarga solo lo pedido y respalda lo que reemplaza. También se puede
+  vincular una carpeta vieja contra su origen sin descargar ni mover nada:
+  emparejamiento automático cuando es único, conflictos a elegir y resumen
+  antes de confirmar.
+- **Karaoke**: letra grande sincronizada con el `.lrc`, línea actual
+  destacada y avance automático. La sincronía es automática; el ajuste
+  manual por canción existe pero vive escondido en la letra expandida, no
+  en la fila principal de controles. Compartir la línea actual como texto
+  desde karaoke o desde la letra expandida.
+- **Reproductor**: portada grande, letra sincronizada, cola editable
+  (siguientes, subir/bajar, quitar, reproducir a continuación), favoritos,
+  aleatorio, repetir y temporizador de sueño. Se minimiza arrastrando
+  hacia abajo siguiendo el dedo y el mini-reproductor queda como su forma
+  chica, sin duplicados ni huecos. El diseño es fondo tinta casi negro con
+  un solo acento magenta; el color lo ponen las portadas: el fondo del
+  reproductor, el mini y la fila que suena se tiñen con el color dominante
+  real de la portada, atenuado para que el texto se lea.
+
+## Servidor de casa y emparejamiento
+
+Las descargas no corren en el teléfono: corren en spo-server, el servidor
+de [spo](https://github.com/Medina0121/spo) en una computadora de casa,
+expuesto con HTTPS y protegido con código de acceso en todas las rutas.
+La dirección del servidor no vive en el código ni se escribe a mano: un
+dispositivo ya emparejado genera una invitación en Ajustes › Descargas y
+el nuevo la pega; dirección y código quedan en la custodia segura del
+dispositivo. Nada de IPs ni hosts a la vista en la experiencia principal.
+
+Cosas que la app muestra sin tecnicismos:
+
+- Si el servidor tarda, lo dice («El servidor de casa tarda en
+  responder») y reintenta; no lo disfraza de «sin conexión». Buscar y las
+  comprobaciones de estado esperan hasta 20 s antes de rendirse.
+- Si la sesión de rescate del servidor está por vencer, avisa con días de
+  anticipación en Actividad y Ajustes para renovarla en casa.
+- El servidor tiene cupo de descargas activas por dispositivo y en total;
+  si se llena, la app lo explica en vez de fallar en silencio.
+- Si el servidor se reinicia a mitad de una operación, el trabajo queda en
+  cola y sigue solo.
+
+También existe un modo local opcional con spo-server corriendo en el mismo
+celular vía Termux (puerto 3000, sin código), pensado para desarrollo. El
+modo principal es el servidor de casa emparejado.
 
 ## Probar en desarrollo
 
-Requisitos: Node, la app Expo Go (SDK 58) en el celular y, para descargas,
-spo-server corriendo en Termux en el mismo celular:
+Requisitos: Node, pnpm y la app Expo Go (SDK 58) en el celular.
 
 ```bash
-# En Termux, una sesión para el servidor de descargas
-cd ~/spo && pnpm start:web
-
-# En otra sesión de Termux, la app (proyecto en ~, nunca en ~/storage:
-# el almacenamiento compartido no permite symlinks y pnpm falla ahí)
-cd ~/splay-app
+# En Termux, el proyecto en ~, nunca en ~/storage: el almacenamiento
+# compartido no permite symlinks y pnpm falla ahí
+cd ~/SPlay
 pnpm install
 node scripts/generar-iconos.mjs
 pnpm exec expo start --localhost --port 8081
 ```
 
-En Expo Go escribe la URL `exp://127.0.0.1:8081`. En el primer arranque elige la carpeta
-`Music › Spotify`. El servidor por defecto es `127.0.0.1:3000`; desde la TV
-pon la IP del celular en Ajustes.
+En Expo Go se abre `exp://127.0.0.1:8081`. En el primer arranque se elige
+la carpeta de música y se pega la invitación de emparejamiento en
+Ajustes › Descargas. Actualizar es `git pull` en la misma carpeta.
 
-## Notas honestas
-
-- El fondo del reproductor y el karaoke usan los colores reales de la
-  portada: miniatura PNG de 24x24 con expo-image-manipulator y píxeles
-  decodificados en JS (`src/services/paletteCore.ts`), atenuados para que
-  el texto blanco se lea. Se calcula una vez por canción y se cachea.
-- La sincronía de letra se puede ajustar por canción (botón Sincronía en
-  reproductor y karaoke, con calibración por toque); el ajuste vive en
-  el cliente y nunca modifica el .lrc.
-- En Expo Go, el selector de carpeta SAF y la reproducción de URIs
-  `content://` dependen del dispositivo; la forma final es APK como H!Play.
-- En algunos TV boxes el selector SAF no abre: ahí la biblioteca local puede
-  no estar disponible y queda Descargas con el servidor por IP.
-- spo-server no lleva contraseña en esta versión: solo red local, no lo
-  expongas a internet.
+En Expo Go hay límites que no son de la app: reproducción en segundo plano
+y controles de pantalla de bloqueo se confirman en el APK instalado, no en
+Expo Go.
 
 ## Verificación
 
 ```bash
+pnpm test          # núcleo puro con node --test, sin emulador
 npx tsc --noEmit
 npx expo lint
-npx expo-doctor
 ```
 
-## Playlists vinculadas y emparejamiento (rama mejoras/splay-valy-playlists)
+La lógica delicada vive en módulos puros con pruebas: manifiesto y
+Cuidado, caché de biblioteca, traducción de errores del servidor, Buscar
+(ya-en-biblioteca, recientes, destinos), paleta de portada y gestos del
+reproductor.
 
-- **Inicio / Actividad / Karaoke / Ajustes.** Pegar el link de una
-  playlist en Actividad la guarda en una subcarpeta interna de la
-  app, sin elegir carpetas. La carpeta externa (SAF) es opcional y
-  solo se lee.
-- **Detalle de playlist**: mosaico 2x2, estado de vínculo, última
-  revisión, Reproducir / Aleatorio / Buscar nuevas, pestañas
-  Canciones y Cuidado. Cuidado lista faltantes, letras ausentes o
-  sin sincronizar, versión incorrecta, calidad baja, canciones
-  quitadas del origen (se conservan), duplicados y solo locales;
-  reparar descarga solo lo pedido y respalda lo que reemplaza.
-- **Vincular una carpeta vieja** compara contra el origen sin
-  descargar ni mover nada: emparejamiento único automático,
-  conflictos a elegir, resumen y confirmación.
-- **Operaciones** (descarga/revisión/buscar nuevas/reparación)
-  contra el contrato spo v2 (`/api/capabilities`); con servidor
-  viejo cae a descarga clásica y lo dice. La operación activa se
-  persiste y se recupera al reabrir la app; Actividad guarda el
-  historial.
-- **Emparejamiento**: la dirección del servidor de casa ya no vive
-  en el código. Un dispositivo emparejado genera una invitación en
-  Ajustes › Descargas y el nuevo la pega; dirección y código se
-  guardan en la custodia segura del dispositivo. Las instalaciones
-  anteriores migran solas desde sus ajustes guardados.
-- **Índice local** versionado con escritura atómica y respaldo: si
-  se daña, se pierde el vínculo, nunca la música.
-- Pruebas del núcleo: `pnpm test` (node --test, sin emulador).
+## Estructura
+
+- `App.tsx`: navegación por pestañas, mini-reproductor y hojas de
+  reproductor/karaoke con su animación y arrastre.
+- `src/screens/`: Inicio, Buscar, Actividad, Karaoke, Ajustes, detalle de
+  playlist y reproductor.
+- `src/services/`: biblioteca SAF y su caché, manifiesto local, cliente del
+  servidor spo, catálogo de Buscar, paleta de portada y ajustes.
+- `src/state/`: estado de la app, reproductor y operaciones de descarga.
+- `tests/`: pruebas del núcleo puro.
+
+## Relación con spo
+
+spo es el motor (CLI y servidor): metadata, descarga de la pista correcta,
+letra sincronizada, auditoría y reparación. S!Play no reimplementa nada de
+eso: le pide operaciones al servidor (descargar, revisar, buscar nuevas,
+reparar) y se queda con la biblioteca, la reproducción y la experiencia.
+El contrato entre ambos y el detalle del motor están en el README de
+[spo](https://github.com/Medina0121/spo).
