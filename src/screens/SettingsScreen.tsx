@@ -78,8 +78,11 @@ export const SettingsScreen = (): React.JSX.Element => {
     app.updateSettings({ serverUrl: invite.serverUrl, accessCode: invite.accessCode });
     setInviteDraft('');
     setPairingMessage('Dispositivo emparejado. Se comprueba la conexión…');
-    await ops.refreshCapabilities();
-    app.refreshServer().catch(() => undefined);
+    // Contra la invitación recién pegada, no contra el estado
+    // anterior que aún no se propagó.
+    const target = { baseUrl: invite.serverUrl, accessCode: invite.accessCode };
+    await ops.refreshCapabilities(target);
+    app.refreshServer(target).catch(() => undefined);
   };
 
   const copyInvite = async (): Promise<void> => {
@@ -365,7 +368,13 @@ export const SettingsScreen = (): React.JSX.Element => {
           onChangeText={setCodeDraft}
           onEndEditing={() => {
             if (codeDraft !== null) {
-              app.updateSettings({ accessCode: codeDraft.trim() });
+              const accessCode = codeDraft.trim();
+              app.updateSettings({ accessCode });
+              // Mismo defecto que la invitación: comprobar ya con
+              // el código nuevo, no con el anterior.
+              const target = { baseUrl: app.baseUrl, accessCode };
+              ops.refreshCapabilities(target).catch(() => undefined);
+              app.refreshServer(target).catch(() => undefined);
             }
             setCodeDraft(null);
           }}
@@ -416,7 +425,12 @@ export const SettingsScreen = (): React.JSX.Element => {
                         serverUrl: pairing.serverUrl,
                         accessCode: pairing.accessCode,
                       });
-                      ops.refreshCapabilities().catch(() => undefined);
+                      ops
+                        .refreshCapabilities({
+                          baseUrl: pairing.serverUrl.replace(/\/$/, ''),
+                          accessCode: pairing.accessCode,
+                        })
+                        .catch(() => undefined);
                     } else {
                       setPairingMessage(
                         'No hay emparejamiento guardado: se pega una invitación para usar el servidor de casa.',
@@ -432,7 +446,12 @@ export const SettingsScreen = (): React.JSX.Element => {
                 style={styles.secondaryBtn}
                 onPress={() => {
                   app.updateSettings({ serverUrl: LOCAL_SERVER_URL });
-                  ops.refreshCapabilities().catch(() => undefined);
+                  ops
+                    .refreshCapabilities({
+                      baseUrl: LOCAL_SERVER_URL,
+                      accessCode: app.settings.accessCode,
+                    })
+                    .catch(() => undefined);
                 }}
                 accessibilityLabel="Usar este dispositivo con Termux para descargas"
               >

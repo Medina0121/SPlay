@@ -119,7 +119,12 @@ export type LinkProposal = {
 type OperationsState = {
   serverMode: ServerMode;
   capabilities: Capabilities | null;
-  refreshCapabilities: () => Promise<{ mode: ServerMode; caps: Capabilities | null }>;
+  // target: comprobación inmediata contra URL/código recién
+  // cambiados, sin esperar a que el estado se propague.
+  refreshCapabilities: (target?: {
+    baseUrl: string;
+    accessCode: string;
+  }) => Promise<{ mode: ServerMode; caps: Capabilities | null }>;
   active: ActiveOperation | null;
   starting: boolean;
   history: HistoryEntry[];
@@ -229,9 +234,15 @@ export const OperationsProvider = ({
   }, []);
 
   const refreshCapabilities = useCallback(
-    async (): Promise<{ mode: ServerMode; caps: Capabilities | null }> => {
+    async (target?: {
+      baseUrl: string;
+      accessCode: string;
+    }): Promise<{ mode: ServerMode; caps: Capabilities | null }> => {
       const attempt = async (): Promise<{ mode: ServerMode; caps: Capabilities | null }> => {
-      const { baseUrl, settings } = appRef.current;
+      // Con target manda lo recién pegado/cambiado: appRef.current
+      // todavía puede traer la URL/código anteriores.
+      const baseUrl = target?.baseUrl ?? appRef.current.baseUrl;
+      const accessCode = target?.accessCode ?? appRef.current.settings.accessCode;
       if (!baseUrl) {
           setServerMode('unpaired');
           capabilitiesRef.current = null;
@@ -239,7 +250,7 @@ export const OperationsProvider = ({
           return { mode: 'unpaired', caps: null };
         }
         try {
-          const caps = await getCapabilities(baseUrl, settings.accessCode);
+          const caps = await getCapabilities(baseUrl, accessCode);
           if (caps && caps.apiVersion >= 2) {
             capabilitiesRef.current = caps;
             setCapabilities(caps);
@@ -248,7 +259,7 @@ export const OperationsProvider = ({
           }
           // Sin capabilities (404): servidor viejo. Se confirma salud
           // con la ruta clásica, distinguiendo código rechazado.
-          const check = await checkServerDetailed(baseUrl, settings.accessCode);
+          const check = await checkServerDetailed(baseUrl, accessCode);
           capabilitiesRef.current = null;
           setCapabilities(null);
           const mode: ServerMode = serverModeForProbe(check.status, check.online, check.errorCode);

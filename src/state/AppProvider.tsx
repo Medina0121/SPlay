@@ -96,7 +96,10 @@ type AppState = {
   baseUrl: string;
   castBaseUrl: string;
   serverOnline: boolean | null;
-  refreshServer: () => Promise<void>;
+  refreshServer: (target?: {
+    baseUrl: string;
+    accessCode: string;
+  }) => Promise<void>;
   collections: Collection[];
   manifest: Manifest;
   manifestRecovered: 'main' | 'backup' | 'empty';
@@ -371,13 +374,19 @@ export const AppProvider = ({ children }: { children: React.ReactNode }): React.
     [doRescan],
   );
 
-  const refreshServer = useCallback(async (): Promise<void> => {
-    if (!baseUrl) {
-      setServerOnline(false);
-      return;
-    }
-    setServerOnline(await checkServer(baseUrl, settings.accessCode));
-  }, [baseUrl, settings.accessCode]);
+  const refreshServer = useCallback(
+    async (target?: { baseUrl: string; accessCode: string }): Promise<void> => {
+      const url = target?.baseUrl ?? baseUrl;
+      if (!url) {
+        setServerOnline(false);
+        return;
+      }
+      setServerOnline(
+        await checkServer(url, target?.accessCode ?? settings.accessCode),
+      );
+    },
+    [baseUrl, settings.accessCode],
+  );
 
   const updateManifest = useCallback(async (next: Manifest): Promise<void> => {
     manifestRef.current = next;
