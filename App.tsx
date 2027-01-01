@@ -8,7 +8,7 @@
 // se escucha una sola vez consultando la pila de interceptores
 // de src/state/backHandler.ts.
 
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Animated,
@@ -20,7 +20,7 @@ import {
   useWindowDimensions,
   type GestureResponderHandlers,
 } from 'react-native';
-import { dragOffsetOf, shouldDismissDrag } from './src/services/overlayCore';
+import { closedOffsetOf, dragOffsetOf, shouldDismissDrag } from './src/services/overlayCore';
 import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
@@ -67,8 +67,12 @@ const AnimatedOverlay = ({
   children: (dragHandlers: GestureResponderHandlers, settled: boolean) => React.ReactNode;
 }): React.JSX.Element => {
   const { height } = useWindowDimensions();
-  const [offset] = useState(() => new Animated.Value(height));
+  // Cierre con margen más allá de la ventana: la hoja no asoma
+  // ni un píxel bajo la barra inferior al minimizar.
+  const closedOffset = closedOffsetOf(height);
+  const [offset] = useState(() => new Animated.Value(closedOffset));
   const [settled, setSettled] = useState(false);
+  const closedRef = useRef(false);
 
   useEffect(() => {
     const spring = Animated.spring(offset, {
@@ -86,18 +90,34 @@ const AnimatedOverlay = ({
 
   useEffect(() => {
     if (!closing) return;
+    // Desmontar sí o sí al terminar: si la primavera se
+    // interrumpe o su cola lenta nunca declara reposo, el
+    // respaldo desmonta igual y la hoja no queda asomando ni
+    // bloqueando toques. Los umbrales de reposo son anchos a
+    // propósito: con el margen, «casi llegó» ya es invisible.
+    const finish = (): void => {
+      if (closedRef.current) return;
+      closedRef.current = true;
+      onClosed();
+    };
     const spring = Animated.spring(offset, {
-      toValue: height,
-      stiffness: 210,
+      toValue: closedOffset,
+      stiffness: 230,
       damping: 30,
       mass: 0.9,
+      restSpeedThreshold: 24,
+      restDisplacementThreshold: 24,
       useNativeDriver: true,
     });
     spring.start(({ finished }) => {
-      if (finished) onClosed();
+      if (finished) finish();
     });
-    return () => spring.stop();
-  }, [closing, height, offset, onClosed]);
+    const fallback = setTimeout(finish, 650);
+    return () => {
+      spring.stop();
+      clearTimeout(fallback);
+    };
+  }, [closing, closedOffset, offset, onClosed]);
 
   const panResponder = useMemo(
     () =>
@@ -308,21 +328,39 @@ const Shell = (): React.JSX.Element => {
       </View>
       <View style={styles.tvMain}>
         {screen}
+        <View
+          style={overlayOpen ? styles.miniHidden : undefined}
+          pointerEvents={overlayOpen ? 'none' : 'auto'}
+          accessibilityElementsHidden={overlayOpen}
+          importantForAccessibility={overlayOpen ? 'no-hide-descendants' : 'auto'}
+        >
+          <MiniPlayer
+            onOpen={openPlayerFromMini}
+            preferredFocus={miniPreferred}
+            onPreferredFocus={clearRestoreFocus}
+          />
+        </View>
+      </View>
+    </View>
+  ) : (
+    <>
+      <View style={styles.main}>{screen}</View>
+      {/* Con la hoja abierta o cerrando, el mini no se ve: es la
+          misma hoja en su forma chica y reaparece al desmontar
+          el overlay, sin dos reproductores a la vez. Oculto con
+          opacidad para no mover el layout de la lista. */}
+      <View
+        style={overlayOpen ? styles.miniHidden : undefined}
+        pointerEvents={overlayOpen ? 'none' : 'auto'}
+        accessibilityElementsHidden={overlayOpen}
+        importantForAccessibility={overlayOpen ? 'no-hide-descendants' : 'auto'}
+      >
         <MiniPlayer
           onOpen={openPlayerFromMini}
           preferredFocus={miniPreferred}
           onPreferredFocus={clearRestoreFocus}
         />
       </View>
-    </View>
-  ) : (
-    <>
-      <View style={styles.main}>{screen}</View>
-      <MiniPlayer
-        onOpen={openPlayerFromMini}
-        preferredFocus={miniPreferred}
-        onPreferredFocus={clearRestoreFocus}
-      />
       <View style={styles.pillBar} accessibilityRole="tablist">
         {TABS.map(tabButton)}
       </View>
@@ -381,6 +419,7 @@ const styles = StyleSheet.create({
   root: { flex: 1, backgroundColor: colors.bg },
   main: { flex: 1 },
   hidden: { display: 'none' },
+  miniHidden: { opacity: 0 },
   // En flujo normal (shell oculto con display:none): respeta el
   // área segura igual que antes de ser overlay.
   // Hoja sólida: opaca, esquinas superiores redondeadas y borde

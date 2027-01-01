@@ -14,3 +14,11 @@ export const shouldDismissDrag = (dy: number, vy: number): boolean =>
 // no se mueve al intentar subir más allá de su sitio.
 export const dragOffsetOf = (dy: number): number =>
   dy >= 0 ? dy : dy * 0.12;
+
+// Destino de cierre: altura de ventana más margen. La hoja
+// queda fuera de pantalla garantizado aunque la primavera se
+// detenga unos píxeles antes de su destino; sin esto asomaba
+// la pestaña del reproductor bajo la barra inferior.
+export const CLOSED_MARGIN = 64;
+export const closedOffsetOf = (windowHeight: number): number =>
+  windowHeight + CLOSED_MARGIN;

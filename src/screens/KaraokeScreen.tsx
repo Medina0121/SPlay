@@ -22,6 +22,7 @@ import { LyricsSyncControl } from '../components/LyricsSync';
 import { CastButton } from '../components/CastSheet';
 import { getCoverPalette } from '../services/palette';
 import { LinearGradient } from 'expo-linear-gradient';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { activeLineIndex } from '../services/lrc';
 import { shareLyricLine } from '../services/share';
 
@@ -200,6 +201,10 @@ export const KaraokeScreen = ({
   visible?: boolean;
 }): React.JSX.Element => {
   const app = useApp();
+  const insets = useSafeAreaInsets();
+  // En pantalla completa la hoja es absoluta y el inset no
+  // llega solo; en pestaña el SafeAreaView ya lo aplica.
+  const topInset = active ? insets.top : 0;
   const [choosing, setChoosing] = useState(false);
   // Modo fiesta: en TV entra solo; en celular se activa con botón.
   const [party, setParty] = useState(isTV);
@@ -273,7 +278,7 @@ export const KaraokeScreen = ({
   // Sin canción con letra en reproducción: elegir una para cantar.
   if (choosing || !current || lines.length === 0) {
     return (
-      <View style={styles.root}>
+      <View style={[styles.root, { paddingTop: (isTV ? 28 : 14) + topInset }]}>
         <Text style={styles.title}>Karaoke</Text>
         <Text style={styles.subtitle}>
           {withLyrics.length} con letra sincronizada
@@ -318,7 +323,7 @@ export const KaraokeScreen = ({
   const nextTrack = app.nextInQueue;
 
   return (
-    <View style={styles.stage}>
+    <View style={[styles.stage, { paddingTop: (isTV ? 24 : 12) + topInset }]}>
       <LinearGradient
         colors={[palette[1], colors.bg]}
         start={{ x: 0, y: 0 }}

@@ -18,6 +18,7 @@ import {
   type GestureResponderHandlers,
 } from 'react-native';
 import { LinearGradient } from 'expo-linear-gradient';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { colors, isTV, sizes } from '../theme';
 import type { LyricLine, Track } from '../types';
@@ -304,8 +305,16 @@ export const PlayerScreen = ({
   settled?: boolean;
 }): React.JSX.Element => {
   const app = useApp();
+  const insets = useSafeAreaInsets();
   const { height: windowHeight } = useWindowDimensions();
-  const coverSize = isTV ? 320 : Math.max(196, Math.min(264, Math.round(windowHeight * 0.31)));
+  // La hoja es absoluta sobre el SafeAreaView: el inset superior
+  // no llega solo y la fila de arriba pegaba con la barra de
+  // estado. Se suma aquí y la portada se achica en proporción
+  // para que los botones de abajo sigan visibles.
+  const topPadding = insets.top + (isTV ? 30 : 18);
+  const coverSize = isTV
+    ? 320
+    : Math.max(188, Math.min(264, Math.round((windowHeight - insets.top) * 0.3)));
   const [lyricsFor, setLyricsFor] = useState<string | null>(null);
   const [queueOpen, setQueueOpen] = useState(false);
   const [sleepOpen, setSleepOpen] = useState(false);
@@ -390,7 +399,7 @@ export const PlayerScreen = ({
 
   if (!current) {
     return (
-      <View style={styles.root}>
+      <View style={[styles.root, { paddingTop: topPadding }]}>
         <Text style={styles.empty}>No hay canción en reproducción.</Text>
         <FocusPressable
           style={styles.closeBtn}
@@ -422,7 +431,7 @@ export const PlayerScreen = ({
     <View style={styles.root}>
       <LivingBackground palette={shownPalette} settled={settled} />
       <ScrollView
-        contentContainerStyle={styles.scroll}
+        contentContainerStyle={[styles.scroll, { paddingTop: topPadding }]}
         showsVerticalScrollIndicator={false}
         focusable={!isTV}
       >
@@ -565,7 +574,7 @@ export const PlayerScreen = ({
 
 const styles = StyleSheet.create({
   root: { flex: 1, backgroundColor: colors.bg, overflow: 'hidden' },
-  scroll: { paddingHorizontal: 22, paddingTop: isTV ? 30 : 14, paddingBottom: 40 },
+  scroll: { paddingHorizontal: 22, paddingBottom: 40 },
   empty: { color: colors.muted, textAlign: 'center', marginTop: 80, fontSize: sizes.bodyFont },
   closeBtn: {
     alignSelf: 'center',
