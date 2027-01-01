@@ -9,7 +9,17 @@
 // de src/state/backHandler.ts.
 
 import React, { useCallback, useEffect, useState } from 'react';
-import { ActivityIndicator, Animated, BackHandler, Easing, StyleSheet, Text, View } from 'react-native';
+import {
+  ActivityIndicator,
+  Animated,
+  BackHandler,
+  PanResponder,
+  StyleSheet,
+  Text,
+  View,
+  type GestureResponderHandlers,
+} from 'react-native';
+import { dragOffsetOf, shouldDismissDrag } from './src/services/overlayCore';
 import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
@@ -38,54 +48,94 @@ const TABS: { key: TabKey; label: string; icon: IconName }[] = [
   { key: 'ajustes', label: 'Ajustes', icon: 'settings-outline' },
 ];
 
-// Reproductor/karaoke entran y salen con movimiento, no en seco:
-// el shell queda visible debajo y el overlay sube con opacidad y
-// una escala leve (driver nativo, sin blur: la Mirati lo aguanta).
-// Al cerrar se anima primero y se desmonta al terminar.
+// Reproductor/karaoke entran con resorte, sin rebote gelatinoso
+// y sin escalar la pantalla completa. El reproductor además se
+// minimiza arrastrando hacia abajo desde su zona superior: sigue
+// el dedo y cierra o regresa según distancia y velocidad. Lo
+// pesado de adentro espera a `settled` para no montar gradientes
+// y letra mientras la entrada todavía se mueve.
 const AnimatedOverlay = ({
   closing,
   onClosed,
+  onDismissRequest,
   children,
 }: {
   closing: boolean;
   onClosed: () => void;
-  children: React.ReactNode;
+  onDismissRequest?: () => void;
+  children: (dragHandlers: GestureResponderHandlers, settled: boolean) => React.ReactNode;
 }): React.JSX.Element => {
   const [anim] = useState(() => new Animated.Value(0));
+  const [drag] = useState(() => new Animated.Value(0));
+  const [settled, setSettled] = useState(false);
   useEffect(() => {
-    Animated.timing(anim, {
+    const spring = Animated.spring(anim, {
       toValue: 1,
-      duration: 260,
-      easing: Easing.out(Easing.cubic),
+      stiffness: 190,
+      damping: 27,
+      mass: 0.9,
       useNativeDriver: true,
-    }).start();
+    });
+    spring.start(({ finished }) => {
+      if (finished) setSettled(true);
+    });
+    return () => spring.stop();
   }, [anim]);
   useEffect(() => {
     if (!closing) return;
-    Animated.timing(anim, {
+    const spring = Animated.spring(anim, {
       toValue: 0,
-      duration: 200,
-      easing: Easing.in(Easing.cubic),
+      stiffness: 210,
+      damping: 30,
+      mass: 0.9,
       useNativeDriver: true,
-    }).start(({ finished }) => {
+    });
+    spring.start(({ finished }) => {
       if (finished) onClosed();
     });
+    return () => spring.stop();
   }, [anim, closing, onClosed]);
+  const [panResponder] = useState(() =>
+    PanResponder.create({
+      // Solo reclama el gesto si baja claro y vertical: el scroll
+      // de la letra y los botones siguen siendo suyos.
+      onMoveShouldSetPanResponderCapture: (_e, gesture) =>
+        gesture.dy > 14 && Math.abs(gesture.dy) > Math.abs(gesture.dx) * 1.4,
+      onPanResponderMove: (_e, gesture) => {
+        drag.setValue(dragOffsetOf(gesture.dy));
+      },
+      onPanResponderRelease: (_e, gesture) => {
+        if (shouldDismissDrag(gesture.dy, gesture.vy)) {
+          onDismissRequest?.();
+        } else {
+          Animated.spring(drag, {
+            toValue: 0,
+            stiffness: 220,
+            damping: 26,
+            useNativeDriver: true,
+          }).start();
+        }
+      },
+      onPanResponderTerminate: () => {
+        Animated.spring(drag, {
+          toValue: 0,
+          stiffness: 220,
+          damping: 26,
+          useNativeDriver: true,
+        }).start();
+      },
+    }),
+  );
+  const translateY = Animated.add(
+    anim.interpolate({ inputRange: [0, 1], outputRange: [420, 0] }),
+    drag,
+  );
   return (
     <Animated.View
-      style={[
-        styles.overlay,
-        {
-          opacity: anim,
-          transform: [
-            { translateY: anim.interpolate({ inputRange: [0, 1], outputRange: [56, 0] }) },
-            { scale: anim.interpolate({ inputRange: [0, 1], outputRange: [0.98, 1] }) },
-          ],
-        },
-      ]}
+      style={[styles.overlay, { opacity: anim, transform: [{ translateY }] }]}
       pointerEvents={closing ? 'none' : 'auto'}
     >
-      {children}
+      {children(panResponder.panHandlers, settled && !closing)}
     </Animated.View>
   );
 };
@@ -287,11 +337,22 @@ const Shell = (): React.JSX.Element => {
       </View>
       {karaokeFull ? (
         <AnimatedOverlay closing={closingOverlay === 'karaoke'} onClosed={finishCloseKaraoke}>
-          <KaraokeScreen active visible onExit={closeKaraokeFull} />
+          {() => <KaraokeScreen active visible onExit={closeKaraokeFull} />}
         </AnimatedOverlay>
       ) : playerOpen ? (
-        <AnimatedOverlay closing={closingOverlay === 'player'} onClosed={finishClosePlayer}>
-          <PlayerScreen onClose={closePlayer} onKaraoke={openKaraokeFull} />
+        <AnimatedOverlay
+          closing={closingOverlay === 'player'}
+          onClosed={finishClosePlayer}
+          onDismissRequest={closePlayer}
+        >
+          {(dragHandlers, settled) => (
+            <PlayerScreen
+              onClose={closePlayer}
+              onKaraoke={openKaraokeFull}
+              dragHandlers={dragHandlers}
+              settled={settled}
+            />
+          )}
         </AnimatedOverlay>
       ) : null}
       <UpdateChecker />

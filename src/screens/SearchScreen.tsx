@@ -3,15 +3,27 @@
 // pregunta carpeta destino y al terminar suena completa. Una
 // parada de foco por fila: tocar abre las acciones de esa canción.
 
-import React, { memo, useCallback, useEffect, useMemo, useState } from 'react';
-import { FlatList, StyleSheet, Text, TextInput, View } from 'react-native';
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  FlatList,
+  LayoutAnimation,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
+  type LayoutChangeEvent,
+  type NativeScrollEvent,
+  type NativeSyntheticEvent,
+} from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { Image } from 'expo-image';
 import { colors, isTV, sizes, spacing } from '../theme';
 import { useApp } from '../state/AppProvider';
 import { useOperations } from '../state/OperationsProvider';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { FadeIn, FocusPressable } from '../components/ui';
+import { accentFill, FadeIn, FocusPressable } from '../components/ui';
+import { getCoverPalette } from '../services/palette';
+import { hexWithAlpha } from '../services/paletteCore';
 import {
   catalogTitleOf,
   findInLibrary,
@@ -39,6 +51,19 @@ type Row =
   | { kind: 'track'; track: CatalogTrack }
   | { kind: 'album'; album: CatalogAlbum }
   | { kind: 'artist'; artist: CatalogArtist };
+
+// Identidad mínima por género: un punto de color propio, sin
+// convertir la pantalla en confeti.
+const GENRE_DOTS: Record<string, string> = {
+  Cumbia: '#F59E0B',
+  Banda: '#EAB308',
+  'Reguetón': '#FF2E88',
+  'Rock en español': '#EF4444',
+  Pop: '#EC4899',
+  'Norteño': '#A16207',
+  'Electrónica': '#22D3EE',
+  Baladas: '#A78BFA',
+};
 
 const TYPE_LABELS: { type: SearchType; label: string }[] = [
   { type: 'track', label: 'Canciones' },
@@ -84,6 +109,11 @@ export const SearchScreen = (): React.JSX.Element => {
   const [recents, setRecents] = useState<string[]>([]);
   const [choosingDest, setChoosingDest] = useState(false);
   const [newFolder, setNewFolder] = useState('');
+  const [tintFor, setTintFor] = useState<{ id: number; color: string } | null>(null);
+  const listRef = useRef<FlatList<Row>>(null);
+  const scrollOffset = useRef(0);
+  const viewportH = useRef(0);
+  const rowLayout = useRef(new Map<number, { y: number; height: number }>());
 
   const folders = useMemo(() => {
     const seen = new Set<string>();
@@ -220,6 +250,62 @@ export const SearchScreen = (): React.JSX.Element => {
     [app.baseUrl, app.settings.accessCode],
   );
 
+  // Tinte de la portada de la fila abierta o sonando: lavado
+  // sutil detrás de esa fila, no de toda la lista.
+  const tintTrack = selected;
+  useEffect(() => {
+    let alive = true;
+    if (!tintTrack?.coverUrl) return;
+    const tintId = tintTrack.deezerId;
+    const synthetic = previewTrackOf({ ...tintTrack, previewUrl: tintTrack.previewUrl ?? 'x' });
+    if (!synthetic) return;
+    getCoverPalette(synthetic)
+      .then((found) => {
+        if (alive) setTintFor({ id: tintId, color: hexWithAlpha(found.colors[0], 0.32) });
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, [tintTrack]);
+
+  const animateLayout = useCallback((): void => {
+    LayoutAnimation.configureNext({
+      duration: 240,
+      create: { type: 'easeInEaseOut', property: 'opacity' },
+      update: { type: 'easeInEaseOut' },
+      delete: { type: 'easeInEaseOut', property: 'opacity' },
+    });
+  }, []);
+
+  // Tocar una fila la expande en su lugar; tocar la misma la
+  // cierra. Si la expansión queda bajo el mini-reproductor, la
+  // lista se acomoda lo justo, sin mandar a nadie arriba.
+  const toggleTrack = useCallback(
+    (track: CatalogTrack, index: number): void => {
+      animateLayout();
+      const opening = selected?.deezerId !== track.deezerId;
+      setSelected(opening ? track : null);
+      setChoosingDest(false);
+      if (opening) {
+        setTimeout(() => {
+          const layout = rowLayout.current.get(index);
+          if (!layout || !viewportH.current) return;
+          const bottom = layout.y + layout.height;
+          const visibleBottom = scrollOffset.current + viewportH.current - 150;
+          if (bottom > visibleBottom) {
+            listRef.current?.scrollToIndex({
+              index,
+              animated: true,
+              viewPosition: 0.32,
+            });
+          }
+        }, 260);
+      }
+    },
+    [animateLayout, selected],
+  );
+
   const downloadTo = useCallback(
     async (destFolder: string | null): Promise<void> => {
       if (!selected) return;
@@ -250,6 +336,122 @@ export const SearchScreen = (): React.JSX.Element => {
           : idle && chart.length > 0
             ? 'Lo más escuchado ahora.'
             : 'Canción, artista o álbum.';
+
+  // Acciones de la canción abierta, debajo de su fila: sin
+  // repetir portada ni título, que la fila ya los muestra.
+  const renderExpansion = useCallback((): React.JSX.Element | null => {
+    if (!selected) return null;
+    return (
+      <FadeIn>
+                <View style={styles.panel}>
+                  {!choosingDest ? (
+                    <View style={styles.actions}>
+                      {selectedLocal ? (
+                        <FocusPressable
+                          style={styles.primaryBtn}
+                          onPress={() => app.playTrack([selectedLocal], 0)}
+                          accessibilityLabel="Reproducir la de tu biblioteca"
+                        >
+                          <Ionicons name="play" size={18} color={colors.text} />
+                          <Text style={styles.actionText}>Reproducir</Text>
+                        </FocusPressable>
+                      ) : (
+                        <>
+                          {selected.previewUrl ? (
+                            <FocusPressable
+                              style={styles.primaryBtn}
+                              onPress={() => {
+                                const preview = previewTrackOf(selected);
+                                if (preview) app.playTrack([preview], 0);
+                              }}
+                              accessibilityLabel="Escuchar vista previa de 30 segundos"
+                            >
+                              <Ionicons name="play" size={18} color={colors.text} />
+                              <Text style={styles.actionText}>Vista previa</Text>
+                            </FocusPressable>
+                          ) : (
+                            <Text style={styles.rowSub}>
+                              Esta canción no trae vista previa.
+                            </Text>
+                          )}
+                          <FocusPressable
+                            style={styles.actionBtn}
+                            onPress={() => { animateLayout(); setChoosingDest(true); }}
+                            accessibilityLabel="Descargar"
+                          >
+                            <Ionicons name="download-outline" size={18} color={colors.text} />
+                            <Text style={styles.actionText}>Descargar</Text>
+                          </FocusPressable>
+                        </>
+                      )}
+                      <FocusPressable
+                        style={styles.textBtn}
+                        onPress={() => { animateLayout(); setSelected(null); }}
+                        accessibilityLabel="Cerrar"
+                      >
+                        <Text style={styles.actionText}>Cerrar</Text>
+                      </FocusPressable>
+                    </View>
+                  ) : (
+                    <View style={styles.destList}>
+                      <Text style={styles.panelTitle}>¿Dónde se guarda?</Text>
+                      {folders.map((folder) => (
+                        <FocusPressable
+                          key={folder}
+                          style={styles.destRow}
+                          onPress={() => downloadTo(folder)}
+                          accessibilityLabel={`Guardar en ${folder}`}
+                        >
+                          <Ionicons name="folder-outline" size={20} color={colors.muted} />
+                          <Text style={styles.actionText}>{folder}</Text>
+                        </FocusPressable>
+                      ))}
+                      <FocusPressable
+                        style={styles.destRow}
+                        onPress={() => downloadTo(null)}
+                        accessibilityLabel="Guardar en Descargas"
+                      >
+                        <Ionicons name="download-outline" size={20} color={colors.muted} />
+                        <Text style={styles.actionText}>Descargas</Text>
+                      </FocusPressable>
+                      <View style={styles.inputRow}>
+                        <TextInput
+                          style={styles.input}
+                          value={newFolder}
+                          onChangeText={setNewFolder}
+                          placeholder="Carpeta nueva"
+                          placeholderTextColor={colors.muted}
+                          accessibilityLabel="Nombre de carpeta nueva"
+                        />
+                        <FocusPressable
+                          style={styles.searchBtn}
+                          onPress={() => {
+                            const name = newFolder.trim();
+                            if (name) downloadTo(name);
+                          }}
+                          accessibilityLabel="Guardar en carpeta nueva"
+                        >
+                          <Ionicons name="add" size={20} color={colors.text} />
+                        </FocusPressable>
+                      </View>
+                      <FocusPressable
+                        style={styles.actionBtn}
+                        onPress={() => { animateLayout(); setChoosingDest(false); }}
+                        accessibilityLabel="Volver"
+                      >
+                        <Text style={styles.actionText}>Volver</Text>
+                      </FocusPressable>
+                    </View>
+                  )}
+                  {ops.active ? (
+                    <Text style={styles.rowSub}>
+                      Descargando… el avance se ve en Actividad.
+                    </Text>
+                  ) : null}
+                </View>
+                </FadeIn>
+    );
+  }, [animateLayout, app, choosingDest, downloadTo, folders, newFolder, ops.active, selected, selectedLocal]);
 
   const currentId = app.current?.id;
   const renderRow = useCallback(
@@ -311,17 +513,33 @@ export const SearchScreen = (): React.JSX.Element => {
           : previewing
             ? 'Vista previa sonando'
             : null;
+      const expanded = selected?.deezerId === track.deezerId;
       return (
         <FadeIn index={index}>
+        <View
+          onLayout={(e: LayoutChangeEvent) => {
+            rowLayout.current.set(index, {
+              y: e.nativeEvent.layout.y,
+              height: e.nativeEvent.layout.height,
+            });
+          }}
+          style={
+            expanded || previewing
+              ? [styles.rowWrap, tintFor?.id === track.deezerId ? { backgroundColor: tintFor.color } : styles.rowPlaying]
+              : undefined
+          }
+        >
           <FocusPressable
-            style={[styles.row, previewing ? styles.rowPlaying : null]}
-            onPress={() => {
-              setSelected(track);
-              setChoosingDest(false);
-            }}
+            style={styles.row}
+            onPress={() => toggleTrack(track, index)}
             accessibilityLabel={`${catalogTitleOf(track)}, ${track.artist}${stateLabel ? `. ${stateLabel}` : ''}`}
+            accessibilityState={{ expanded }}
           >
-            {idle ? <Text style={styles.rank}>{index + 1}</Text> : null}
+            {idle ? (
+              <Text style={[styles.rank, index < 3 ? styles.rankTop : null]}>
+                {index + 1}
+              </Text>
+            ) : null}
             <CoverImage uri={track.coverUrl} size={isTV ? 80 : 64} />
             <View style={styles.rowMeta}>
               <Text style={styles.rowTitle} numberOfLines={1}>
@@ -355,15 +573,37 @@ export const SearchScreen = (): React.JSX.Element => {
               color={local ? colors.ok : previewing ? colors.accent : colors.muted}
             />
           </FocusPressable>
+          {expanded ? renderExpansion() : null}
+        </View>
         </FadeIn>
       );
     },
-    [app.collections, currentId, idle, openAlbum, openArtist, ops.active?.url],
+    [
+      app.collections,
+      currentId,
+      idle,
+      openAlbum,
+      openArtist,
+      ops.active?.url,
+      renderExpansion,
+      selected,
+      tintFor,
+      toggleTrack,
+    ],
   );
 
   return (
     <FlatList
+      ref={listRef}
       data={shownRows}
+      onLayout={(e: LayoutChangeEvent) => {
+        viewportH.current = e.nativeEvent.layout.height;
+      }}
+      onScroll={(e: NativeSyntheticEvent<NativeScrollEvent>) => {
+        scrollOffset.current = e.nativeEvent.contentOffset.y;
+      }}
+      scrollEventThrottle={32}
+      onScrollToIndexFailed={() => undefined}
       keyExtractor={(item) =>
         item.kind === 'track'
           ? `t${item.track.deezerId}`
@@ -458,6 +698,12 @@ export const SearchScreen = (): React.JSX.Element => {
                     }}
                     accessibilityLabel={`Buscar ${suggestion}`}
                   >
+                    <View
+                      style={[
+                        styles.genreDot,
+                        { backgroundColor: GENRE_DOTS[suggestion] ?? colors.accent },
+                      ]}
+                    />
                     <Text style={styles.chipText}>{suggestion}</Text>
                   </FocusPressable>
                 ))}
@@ -470,130 +716,6 @@ export const SearchScreen = (): React.JSX.Element => {
                 </Text>
               ) : null}
             </View>
-          ) : null}
-          {selected ? (
-            <FadeIn>
-            <View style={styles.panel}>
-              <View style={styles.row}>
-                <CoverImage uri={selected.coverUrl} size={isTV ? 88 : 72} />
-                <View style={styles.rowMeta}>
-                  <Text style={styles.panelTitle} numberOfLines={2}>
-                    {catalogTitleOf(selected)}
-                  </Text>
-                  <Text style={styles.rowSub} numberOfLines={1}>
-                    {[selected.artist, selected.album].filter(Boolean).join(' · ')}
-                  </Text>
-                  {selectedLocal ? (
-                    <Text style={styles.inLibrary}>Ya en tu biblioteca</Text>
-                  ) : null}
-                </View>
-              </View>
-              {!choosingDest ? (
-                <View style={styles.actions}>
-                  {selectedLocal ? (
-                    <FocusPressable
-                      style={styles.actionBtn}
-                      onPress={() => app.playTrack([selectedLocal], 0)}
-                      accessibilityLabel="Reproducir la de tu biblioteca"
-                    >
-                      <Ionicons name="play" size={18} color={colors.text} />
-                      <Text style={styles.actionText}>Reproducir</Text>
-                    </FocusPressable>
-                  ) : (
-                    <>
-                      {selected.previewUrl ? (
-                        <FocusPressable
-                          style={styles.actionBtn}
-                          onPress={() => {
-                            const preview = previewTrackOf(selected);
-                            if (preview) app.playTrack([preview], 0);
-                          }}
-                          accessibilityLabel="Escuchar vista previa de 30 segundos"
-                        >
-                          <Ionicons name="play" size={18} color={colors.text} />
-                          <Text style={styles.actionText}>Vista previa</Text>
-                        </FocusPressable>
-                      ) : (
-                        <Text style={styles.rowSub}>
-                          Esta canción no trae vista previa.
-                        </Text>
-                      )}
-                      <FocusPressable
-                        style={styles.actionBtn}
-                        onPress={() => setChoosingDest(true)}
-                        accessibilityLabel="Descargar"
-                      >
-                        <Ionicons name="download-outline" size={18} color={colors.text} />
-                        <Text style={styles.actionText}>Descargar</Text>
-                      </FocusPressable>
-                    </>
-                  )}
-                  <FocusPressable
-                    style={styles.actionBtn}
-                    onPress={() => setSelected(null)}
-                    accessibilityLabel="Cerrar"
-                  >
-                    <Text style={styles.actionText}>Cerrar</Text>
-                  </FocusPressable>
-                </View>
-              ) : (
-                <View style={styles.destList}>
-                  <Text style={styles.panelTitle}>¿Dónde se guarda?</Text>
-                  {folders.map((folder) => (
-                    <FocusPressable
-                      key={folder}
-                      style={styles.destRow}
-                      onPress={() => downloadTo(folder)}
-                      accessibilityLabel={`Guardar en ${folder}`}
-                    >
-                      <Ionicons name="folder-outline" size={20} color={colors.muted} />
-                      <Text style={styles.actionText}>{folder}</Text>
-                    </FocusPressable>
-                  ))}
-                  <FocusPressable
-                    style={styles.destRow}
-                    onPress={() => downloadTo(null)}
-                    accessibilityLabel="Guardar en Descargas"
-                  >
-                    <Ionicons name="download-outline" size={20} color={colors.muted} />
-                    <Text style={styles.actionText}>Descargas</Text>
-                  </FocusPressable>
-                  <View style={styles.inputRow}>
-                    <TextInput
-                      style={styles.input}
-                      value={newFolder}
-                      onChangeText={setNewFolder}
-                      placeholder="Carpeta nueva"
-                      placeholderTextColor={colors.muted}
-                      accessibilityLabel="Nombre de carpeta nueva"
-                    />
-                    <FocusPressable
-                      style={styles.searchBtn}
-                      onPress={() => {
-                        const name = newFolder.trim();
-                        if (name) downloadTo(name);
-                      }}
-                      accessibilityLabel="Guardar en carpeta nueva"
-                    >
-                      <Ionicons name="add" size={20} color={colors.text} />
-                    </FocusPressable>
-                  </View>
-                  <FocusPressable
-                    style={styles.actionBtn}
-                    onPress={() => setChoosingDest(false)}
-                    accessibilityLabel="Volver"
-                  >
-                    <Text style={styles.actionText}>Volver</Text>
-                  </FocusPressable>
-                </View>
-              )}
-              {ops.active ? (
-                <Text style={styles.rowSub}>
-                  Descargando… el avance se ve en Actividad.
-                </Text>
-              ) : null}
-            </View>
-            </FadeIn>
           ) : null}
         </View>
       }
@@ -610,7 +732,7 @@ const styles = StyleSheet.create({
   header: { gap: spacing.sm, marginBottom: spacing.sm },
   title: {
     color: colors.text,
-    fontSize: isTV ? 34 : 26,
+    fontSize: isTV ? 34 : 30,
     fontWeight: '900',
     letterSpacing: -0.5,
   },
@@ -662,7 +784,7 @@ const styles = StyleSheet.create({
   },
   rowMeta: { flex: 1, gap: 2 },
   rowTitle: { color: colors.text, fontSize: isTV ? 19 : 16, fontWeight: '800' },
-  rowArtist: { color: colors.text, fontSize: sizes.smallFont, opacity: 0.85 },
+  rowArtist: { color: colors.text, fontSize: sizes.smallFont + 1, fontWeight: '600', opacity: 0.88 },
   rank: {
     color: colors.muted,
     fontSize: 15,
@@ -671,6 +793,9 @@ const styles = StyleSheet.create({
     textAlign: 'center',
   },
   rowPlaying: { backgroundColor: colors.surface },
+  rowWrap: { borderRadius: 16, paddingHorizontal: 8, marginHorizontal: -8 },
+  rankTop: { color: colors.accent },
+  genreDot: { width: 8, height: 8, borderRadius: 4 },
   stateAccent: { color: colors.accent, fontSize: sizes.smallFont, fontWeight: '700' },
   sectionTitle: {
     color: colors.text,
@@ -689,9 +814,29 @@ const styles = StyleSheet.create({
   },
   panel: {
     gap: spacing.md,
-    paddingVertical: spacing.md,
-    borderTopColor: colors.border,
-    borderTopWidth: StyleSheet.hairlineWidth,
+    paddingTop: spacing.xs,
+    paddingBottom: spacing.md,
+    paddingLeft: isTV ? 106 : 90,
+  },
+  primaryBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    minHeight: sizes.touchMin,
+    justifyContent: 'center',
+    paddingHorizontal: 18,
+    borderRadius: 999,
+    backgroundColor: accentFill,
+    borderWidth: 3,
+    borderColor: 'transparent',
+  },
+  textBtn: {
+    minHeight: sizes.touchMin,
+    justifyContent: 'center',
+    paddingHorizontal: 12,
+    borderRadius: 999,
+    borderWidth: 3,
+    borderColor: 'transparent',
   },
   panelTitle: { color: colors.text, fontSize: sizes.bodyFont, fontWeight: '900' },
   actions: { flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm, alignItems: 'center' },

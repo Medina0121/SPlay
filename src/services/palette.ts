@@ -52,7 +52,7 @@ export const getCoverPalette = async (track: Track): Promise<CoverPalette> => {
     return cached;
   }
   try {
-    const uri = await getCoverUri(track);
+    const uri = track.coverUrl ?? (await getCoverUri(track));
     if (uri) {
       const thumb = await manipulateAsync(
         uri,

@@ -2,7 +2,7 @@
 // El tick de progreso vive en subcomponentes (barra y botón play):
 // portada y textos no se re-renderizan 2 veces por segundo.
 
-import React, { memo, useCallback } from 'react';
+import React, { memo, useCallback, useEffect, useState } from 'react';
 import { StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { colors, isTV, sizes } from '../theme';
@@ -10,6 +10,8 @@ import { useApp, useProgress } from '../state/AppProvider';
 import { Cover, FocusPressable, PlayerErrorBanner } from './ui';
 import { SeekBar } from './SeekBar';
 import { CastButton } from './CastSheet';
+import { getCoverPalette } from '../services/palette';
+import { hexWithAlpha } from '../services/paletteCore';
 
 const PlayPauseButton = memo(({
   onToggle,
@@ -48,7 +50,24 @@ export const MiniPlayer = ({
     if (currentId) toggleFavorite(currentId);
   }, [currentId, toggleFavorite]);
   const onNext = useCallback((): void => app.next(), [app]);
+  // El mini se tiñe con el dominante oscurecido de la portada
+  // que suena: la música pone el color también aquí.
+  const [tintFor, setTintFor] = useState<{ id: string; color: string } | null>(null);
+  useEffect(() => {
+    let alive = true;
+    if (!current) return;
+    const id = current.id;
+    getCoverPalette(current)
+      .then((found) => {
+        if (alive) setTintFor({ id, color: found.colors[0] });
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, [current]);
   if (!current) return null;
+  const tint = tintFor?.id === current.id ? tintFor.color : null;
   const favorite = app.isFavorite(current.id);
 
   return (
@@ -62,7 +81,17 @@ export const MiniPlayer = ({
           onDismiss={app.dismissPlayerError}
         />
       ) : null}
-      <View style={styles.wrap}>
+      <View
+        style={[
+          styles.wrap,
+          tint
+            ? {
+                backgroundColor: hexWithAlpha(tint, 0.42),
+                borderTopColor: hexWithAlpha(tint, 0.85),
+              }
+            : null,
+        ]}
+      >
         <View style={styles.row}>
           <FocusPressable
             style={styles.bar}

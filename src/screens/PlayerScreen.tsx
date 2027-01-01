@@ -14,6 +14,7 @@ import {
   StyleSheet,
   Text,
   View,
+  type GestureResponderHandlers,
 } from 'react-native';
 import { LinearGradient } from 'expo-linear-gradient';
 import { Ionicons } from '@expo/vector-icons';
@@ -286,9 +287,16 @@ PreviewLyrics.displayName = 'PreviewLyrics';
 export const PlayerScreen = ({
   onClose,
   onKaraoke,
+  dragHandlers,
+  settled = true,
 }: {
   onClose: () => void;
   onKaraoke: () => void;
+  // Arrastre para minimizar desde la zona superior/portada.
+  dragHandlers?: GestureResponderHandlers;
+  // La entrada terminó: recién ahí se monta lo pesado (fondo
+  // vivo con deriva, paleta y letra), para que abrir no se atore.
+  settled?: boolean;
 }): React.JSX.Element => {
   const app = useApp();
   const [lyricsFor, setLyricsFor] = useState<string | null>(null);
@@ -339,7 +347,7 @@ export const PlayerScreen = ({
 
   useEffect(() => {
     let alive = true;
-    if (current) {
+    if (current && settled) {
       getCoverPalette(current).then((found) => {
         if (alive) setPalette(found.colors);
       }).catch(() => undefined);
@@ -347,7 +355,7 @@ export const PlayerScreen = ({
     return () => {
       alive = false;
     };
-  }, [current]);
+  }, [current, settled]);
 
   // Atrás por capas: cola > sincronía > sueño > letra expandida >
   // cerrar reproductor (lo último lo hace App.tsx si esto no
@@ -403,12 +411,13 @@ export const PlayerScreen = ({
 
   return (
     <View style={styles.root}>
-      <LivingBackground palette={palette} />
+      {settled ? <LivingBackground palette={palette} /> : null}
       <ScrollView
         contentContainerStyle={styles.scroll}
         showsVerticalScrollIndicator={false}
         focusable={!isTV}
       >
+        <View {...dragHandlers}>
         <View style={styles.topRow}>
           <FocusPressable style={styles.iconBtn} onPress={onClose} accessibilityLabel="Cerrar reproductor">
             <Ionicons name="chevron-down" size={28} color={colors.text} />
@@ -438,6 +447,7 @@ export const PlayerScreen = ({
             <Cover track={current} size={isTV ? 320 : 252} />
           </View>
         )}
+        </View>
 
         <Text style={styles.title} numberOfLines={2}>
           {current.title}
@@ -527,7 +537,7 @@ export const PlayerScreen = ({
         ) : null}
 
         <QueuePanel visible={queueOpen} onClose={closeQueue} />
-        {!showLyrics ? (
+        {!showLyrics && settled ? (
           lines.length > 0 ? (
             <PreviewLyrics lines={lines} offset={offset} onExpand={expandLyrics} />
           ) : plainLyrics ? (
